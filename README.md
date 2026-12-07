@@ -1,2543 +1,699 @@
 <p align="left">
   <img src="docs/media/ecosteer-logo.png" alt="Ecosteer logo" width="220">
 </p>
-<p>
-<h2>
-A framework for runtime replacement, coexistence, rotation, installation, and long-term evolution of cryptographic providers.
-</h2>
-</p>
 
-[1 Overview](#overview)
+# CRAG — Crypto-Agility Framework
 
-[2 Core Concepts](#core-concepts)
+A framework for runtime replacement, coexistence, rotation, installation, and
+long-term evolution of cryptographic providers.
 
-<!--
-[2.1 Provider metadata 7](#provider-metadata)
+## Contents
 
-[2.2 Provider instance state 7](#provider-instance-state)
+**I. Architecture and Core Concepts**
 
-[2.3 Shareable state 7](#shareable-state)
+1. [Overview and scope](#1-overview-and-scope)
+2. [Provider model and lifecycle](#2-provider-model-and-lifecycle)
+3. [Shareable, private, and ciphertext
+   representations](#3-shareable-private-and-ciphertext-representations)
 
-[2.4 Private state 7](#private-state)
+**II. Provider ABI Reference**
 
-[2.5 Provider-owned ciphertext framing
-8](#provider-owned-ciphertext-framing)
--->
-[3 ABI Versioning and Common Types](#abi-versioning-and-common-types)
+4. [ABI versioning and plugin loading](#4-abi-versioning-and-plugin-loading)
+5. [Common types, return codes, and
+   utilities](#5-common-types-return-codes-and-utilities)
+6. [Provider metadata contract](#6-provider-metadata-contract)
+7. [Complete vtable and function
+   contracts](#7-complete-vtable-and-function-contracts)
+8. [Cross-cutting operational and security
+   contracts](#8-cross-cutting-operational-and-security-contracts)
 
-<!--
-[3.1 ABI version 8](#abi-version)
+**III. Provider Implementation Guide**
 
-[3.2 Return codes 8](#return-codes)
+9. [Implementation checklist](#9-implementation-checklist)
+10. [Provider classes and validation](#10-provider-classes-and-validation)
 
-[3.3 Buffer helper 10](#buffer-helper)
--->
-[4 Provider Metadata Contract](#provider-metadata-contract)
+---
 
-<!--
-[4.1 Purpose 10](#purpose)
+# I. Architecture and Core Concepts
 
-[4.2 When it is called 10](#when-it-is-called)
 
-[4.3 Inputs 10](#inputs)
+## 1. Overview and scope
 
-[4.4 Outputs 10](#outputs)
+CRAG allows applications to load and switch between different cryptographic providers at runtime through a common C vtable interface. Each provider manages its own cryptographic algorithms, keys, state, and binary formats, allowing applications to change providers without modifying the code that uses them.
 
-[4.5 Required semantics 11](#required-semantics)
+Once a provider is loaded, the host retrieves its vtable and fixed **CID** (`cid`), creates an instance, and uses the provider API for encryption, decryption, state management, serialization, comparison, and diagnostics.
 
-[4.6 Padding metadata 11](#padding-metadata)
+The existing interface accommodates several encryption-provider classes:
 
-[4.7 Error conditions 11](#error-conditions)
--->
-[5 Lifecycle and State Model](#lifecycle-and-state-model)
+- Symmetric padded block-cipher providers.
+- Symmetric non-padded stream-like providers.
+- Symmetric authenticated-encryption (AEAD) providers.
+- Asymmetric encryption providers, including hybrid constructions.
 
-[6 Full Vtable reference (Cipher Provider Interface)](#full-vtable-reference-cipher-provider-interface)
-<!--
-[6.1 Get\_info 12](#get_info)
 
-[6.1.1 Signature 12](#signature)
+**Scope and assurance.** CRAG is a cryptographic agility framework. Included cipher 
+implementations primarily demonstrate interoperability under a common ABI; their presence 
+does not guarantee security or production suitability. Users are responsible for evaluating 
+the selected providers and their suitability for the intended application.
 
-[6.1.2 Purpose 12](#purpose-1)
+## 2. Provider model and lifecycle
 
-[6.1.3 Caller responsibilities 12](#caller-responsibilities)
 
-[6.1.4 Provider responsibilities 12](#provider-responsibilities)
+Each provider exposes a static vtable (`dvco_cipher_provider_api_t`). Its `get_info()` function reports the ABI version, provider identity, CID, category and capability flags, and padding requirements. These properties belong to the provider implementation and are shared by all its instances.
 
-[6.1.5 Return values 12](#return-values)
+Each instance has its own context (`dvco_cipher_ctx_t *`), containing configuration, cryptographic state, temporary data, and error information. The context is opaque and is managed through the provider API.
 
-[6.2 Create 12](#create)
+A typical lifecycle is:
 
-[6.2.1 Signature 12](#signature-1)
+1. `create()` establishes a context which may require key generation or installation before it can encrypt or decrypt data.
+2. `rotate()` activates fresh state, or an applicable `deserialize_*()` method
+   installs previously serialized state.
+3. `encrypt()`, `decrypt()`, and comparison/serialization operations run only when
+   their required state is present.
+4. `reset()` may clear or reinitialize provider-defined runtime state without
+   destroying the instance.
+5. `destroy()` releases resources and invalidates the handle.
 
-[6.2.2 Purpose 12](#purpose-2)
 
-[6.2.3 When it is called 12](#when-it-is-called-1)
+## 3. Shareable, private, and ciphertext representations
 
-[6.2.4 Inputs 13](#inputs-1)
+CRAG distinguishes three types of binary data: shareable state, private state, and ciphertext. Their internal binary formats are defined by the provider and are not prescribed by the CRAG ABI:
 
-[6.2.5 Configuration semantics 13](#configuration-semantics)
+| Representation | Purpose | Typical contents and treatment |
+|---|---|---|
+| **Shareable** | Material propagated by a host application to reconstruct the provider-defined recipient operation state. | Cryptographic material that can be transferred between provider instances. It may contain secret symmetric keys or public asymmetric keys. When containing secret material, it must be protected accordingly. |
+| **Private** | Local persistence, recovery, or implementation-defined private workflows. Functionality is optional. | Local state, such as private keys, seeds, or configuration parameters. |
+| **Ciphertext** | Output of `encrypt()`, accepted by the corresponding `decrypt()`. | Provider-defined IV/nonce, authentication tag, tweak, header, lengths, and encrypted bytes. It is not a shareable/private state blob. |
 
-[6.2.6 Required success semantics 13](#required-success-semantics)
 
-[6.2.7 Required failure semantics 13](#required-failure-semantics)
+**Shareable state does not always enable both encryption and decryption.** For symmetric providers, it typically 
+contains the key needed for both operations. For asymmetric providers, it may contain only a public key, 
+which enables encryption but not decryption. Whether shareable state enables encryption, decryption, or both 
+depends on the provider implementation.
 
-[6.2.8 Ownership 13](#ownership)
+A shareable blob must contain everything the receiving provider instance needs to perform its intended operation, 
+without depending on the sender's local configuration.
 
-[6.2.9 Error conditions 14](#error-conditions-1)
+**Encryption and decryption compatibility.** The ciphertext format is defined by the provider. Its `decrypt()` function must understand the format produced by `encrypt()`.
 
-[6.3 Destroy 14](#destroy)
+---
 
-[6.3.1 Signature 14](#signature-2)
+# II. Provider ABI Reference
 
-[6.3.2 Purpose 14](#purpose-3)
+## 4. ABI versioning and plugin loading
 
-[6.3.3 When it is called 14](#when-it-is-called-2)
+The public header `c/include/ciphers/cipher_provider.h` currently defines:
 
-[6.3.4 Inputs 14](#inputs-2)
+```c
+#define DVCO_CIPHER_PROVIDER_API_VERSION_MAJOR 2u
+#define DVCO_CIPHER_PROVIDER_API_VERSION_MINOR 0u
+```
 
-[6.3.5 Required semantics 14](#required-semantics-1)
 
-[6.3.6 Ownership 14](#ownership-1)
+**ABI compatibility.** Providers and host applications **MUST** use compatible ABI versions. Different major versions cannot be mixed, while minor versions may introduce backward-compatible changes. ABI 2.0 added `capability_flags` to the metadata structure, making it incompatible with ABI 1.x.
 
-[6.4 Reset 14](#reset)
+**Known limitation.** The current plugin interface cannot check ABI compatibility before calling `get_info()`. An incompatible provider may therefore overwrite the caller's metadata buffer.
 
-[6.4.1 Signature 14](#signature-3)
 
-[6.4.2 Purpose 14](#purpose-4)
+### Plugin entry point
 
-[6.4.3 When it is called 15](#when-it-is-called-3)
+Every plugin shared library must export the canonical function and symbol:
 
-[6.4.4 Expected semantics 15](#expected-semantics)
-
-[6.4.5 Recommendation 15](#recommendation)
-
-[6.4.6 Error Conditions 15](#error-conditions-2)
-
-[6.5 Rotate 15](#rotate)
-
-[6.5.1 Signature 15](#signature-4)
-
-[6.5.2 Purpose 15](#purpose-5)
-
-[6.5.3 When it is called 15](#when-it-is-called-4)
-
-[6.5.4 Required semantics 15](#required-semantics-2)
-
-[6.5.5 Important design assumption 16](#important-design-assumption)
-
-[6.5.6 Freshness requirement 16](#freshness-requirement)
-
-[6.5.7 Failure semantics 16](#failure-semantics)
-
-[6.5.8 Error conditions 16](#error-conditions-3)
-
-[6.6 Serialize\_shareable 16](#serialize_shareable)
-
-[6.6.1 Signature 16](#signature-5)
-
-[6.6.2 Purpose 17](#purpose-6)
-
-[6.6.3 When it is called 17](#when-it-is-called-5)
-
-[6.6.4 Output semantics 17](#output-semantics)
-
-[6.6.5 State requirements 17](#state-requirements)
-
-[6.6.6 Two-call sizing convention 17](#two-call-sizing-convention)
-
-[6.6.7 Error conditions 17](#error-conditions-4)
-
-[6.7 Deserialize\_shareable 18](#deserialize_shareable)
-
-[6.7.1 Signature 18](#signature-6)
-
-[6.7.2 Purpose 18](#purpose-7)
-
-[6.7.3 When it is called 18](#when-it-is-called-6)
-
-[6.7.4 Required semantics 18](#required-semantics-3)
-
-[6.7.5 Blob format 18](#blob-format)
-
-[6.7.6 Local configuration preservation
-18](#local-configuration-preservation)
-
-[6.7.7 Error conditions 19](#error-conditions-5)
-
-[6.8 Compare shareable 19](#compare-shareable)
-
-[6.8.1 Signature 19](#signature-7)
-
-[6.8.2 Purpose 19](#purpose-8)
-
-[6.8.3 When it is called 19](#when-it-is-called-7)
-
-[6.8.4 Required semantics 19](#required-semantics-4)
-
-[6.8.5 Recommended mismatch behavior 19](#recommended-mismatch-behavior)
-
-[6.8.6 State requirements 19](#state-requirements-1)
-
-[6.9 Serialize\_private 20](#serialize_private)
-
-[6.9.1 Signature 20](#signature-8)
-
-[6.9.2 Purpose 20](#purpose-9)
-
-[6.9.3 Support level 20](#support-level)
-
-[6.9.4 Semantics 20](#semantics)
-
-[6.9.5 Relationship to shareable 20](#relationship-to-shareable)
-
-[6.10 Deserialize\_private 20](#deserialize_private)
-
-[6.10.1 Signature 20](#signature-9)
-
-[6.10.2 Purpose 21](#purpose-10)
-
-[6.10.3 Support level 21](#support-level-1)
-
-[6.10.4 Required semantics 21](#required-semantics-5)
-
-[6.10.5 Error conditions 21](#error-conditions-6)
-
-[6.11 Compare private 21](#compare-private)
-
-[6.11.1 Signature 21](#signature-10)
-
-[6.11.2 Purpose 21](#purpose-11)
-
-[6.11.3 Support level 21](#support-level-2)
-
-[6.11.4 Required semantics 22](#required-semantics-6)
-
-[6.12 Encrypt 22](#encrypt)
-
-[6.12.1 Signature 22](#signature-11)
-
-[6.12.2 Purpose 22](#purpose-12)
-
-[6.12.3 Inputs 22](#inputs-3)
-
-[6.12.4 State requirements 22](#state-requirements-2)
-
-[6.12.5 Output semantics 22](#output-semantics-1)
-
-[6.12.6 Two-call sizing convention 23](#two-call-sizing-convention-1)
-
-[6.12.7 AAD semantics 23](#aad-semantics)
-
-[6.12.8 Input validation 23](#input-validation)
-
-[6.12.9 Error conditions 23](#error-conditions-7)
-
-[6.13 Decrypt 23](#decrypt)
-
-[6.13.1 Signature 23](#signature-12)
-
-[6.13.2 Purpose 24](#purpose-13)
-
-[6.13.3 Inputs 24](#inputs-4)
-
-[6.13.4 Required contract 24](#required-contract)
-
-[6.13.5 Two-call sizing convention 24](#two-call-sizing-convention-2)
-
-[6.13.6 AAD semantics 24](#aad-semantics-1)
-
-[6.13.7 AEAD authentication failures 24](#aead-authentication-failures)
-
-[6.13.8 Error conditions 24](#error-conditions-8)
-
-[6.14 Last\_error 25](#last_error)
-
-[6.14.1 Signature 25](#signature-13)
-
-[6.14.2 Purpose 25](#purpose-14)
-
-[6.14.3 Semantics 25](#semantics-1)
-
-[6.14.4 Optionality 25](#optionality)
-
-[6.14.5 Recommendation 25](#recommendation-1)
-
-[6.14.6 Limitations 25](#limitations)
--->
-[7 Buffer and Output Conventions](#buffer-and-output-conventions)
-
-[8 Shareable vs Private Semantics](#shareable-vs-private-semantics)
-<!--
-[8.1 Shareable means 26](#shareable-means)
-
-[8.2 Private means 26](#private-means)
-
-[8.3 Other considerations 27](#other-considerations)
-
-[8.4 What subscriber install expects
-27](#what-subscriber-install-expects)
-
-[8.5 What compare\_\* should verify 27](#what-compare_-should-verify)
--->
-[9 Padding Contract](#padding-contract)
-<!--
-[9.1 Provider responsibility 28](#provider-responsibility)
--->
-[10 Encrypt/Decrypt Contract](#encryptdecrypt-contract)
-<!--
-[10.1 Mandatory rule 28](#mandatory-rule)
-
-[10.2 Outer layer assumptions 28](#outer-layer-assumptions)
-
-[10.3 Other considerations 29](#other-considerations-1)
-
-[10.4 AAD behavior 29](#aad-behavior)
-
-[10.5 AEAD behavior 29](#aead-behavior)
--->
-[11 Error Model and State Semantics](#error-model-and-state-semantics)
-<!--
-[11.1 Invalid argument failures 29](#invalid-argument-failures)
-
-[11.2 Bad state failures 30](#bad-state-failures)
-
-[11.3 Parse failures 30](#parse-failures)
-
-[11.4 Config failures 30](#config-failures)
-
-[11.5 Crypto failures 30](#crypto-failures)
-
-[11.6 Allocation failures 31](#allocation-failures)
-
-[11.7 Feature exists in ABI but not in this provider.
-31](#feature-exists-in-abi-but-not-in-this-provider.)
-
-[11.8 last\_error guidance 31](#last_error-guidance)
--->
-[12 Plugin Entry Point](#plugin-entry-point)
-
-[13 Provider Implementation Checklist](#provider-implementation-checklist)
-<!--
-[13.1 Step 1: define provider identity
-32](#step-1-define-provider-identity)
-
-[13.2 Step 2: define the provider context
-32](#step-2-define-the-provider-context)
-
-[13.3 Step 3: define activation semantics
-32](#step-3-define-activation-semantics)
-
-[13.4 Step 4: define shareable format
-32](#step-4-define-shareable-format)
-
-[13.5 Step 5: define private format 32](#step-5-define-private-format)
-
-[13.6 Step 6: define ciphertext framing
-32](#step-6-define-ciphertext-framing)
-
-[13.7 Step 7: decide AAD policy 33](#step-7-decide-aad-policy)
-
-[13.8 Step 8: decide padding policy 33](#step-8-decide-padding-policy)
-
-[13.9 Step 9: implement two-call sizing correctly
-33](#step-9-implement-two-call-sizing-correctly)
-
-[13.10 Step 10: implement robust input validation
-33](#step-10-implement-robust-input-validation)
-
-[13.11 Step 11: implement secure cleanup
-33](#step-11-implement-secure-cleanup)
-
-[13.12 Step 12: implement useful diagnostics
-33](#step-12-implement-useful-diagnostics)
-
-[13.13 Step 13: verify interoperability
-33](#step-13-verify-interoperability)
--->
-[14 Example Provider Classes](#example-provider-classes)
-<!--
-[14.1 Padded block cipher provider 34](#padded-block-cipher-provider)
-
-[14.2 Non-padded stream-like provider
-34](#non-padded-stream-like-provider)
-
-[14.3 AEAD provider 34](#aead-provider)
-
-[15 Final Notes for Provider Authors
-35](#final-notes-for-provider-authors)
--->
-# Overview
-
-This framework was conceived to explore, in practical implementation terms, one possible way to achieve a high degree of cipher agility in a live system. Its objective is not merely to abstract cipher calls, but to enable the runtime replacement, coexistence, rotation, installation, and long-term evolution of cryptographic providers without requiring redesign of the higher-level solution architecture. In this sense, the project can be read as a pragmatic architectural response to the broader problem of cryptographic agility.
-
-This direction appears strongly convergent with the perspective later
-articulated by NIST in [December 2025 in CSWP 39, Considerations for
-Achieving Cryptographic Agility: Strategies and Practices](https://csrc.nist.gov/pubs/cswp/39/considerations-for-achieving-cryptographic-agility/final). NIST frames
-cryptographic agility as the capability to replace and adapt
-cryptographic algorithms while preserving security and ongoing
-operations. The provider framework in this repository explores one concrete implementation path toward that goal by isolating provider-specific cryptographic logic behind a stable ABI and by enabling provider-defined state serialization, runtime selection, and rotation within an otherwise unchanged higher-level architecture.
-
-More specifically, the provider framework defines the ABI used by runtime-loadable cryptographic provider plugins. A provider encapsulates all provider-specific cryptographic logic behind a stable vtable so that the higher-level application architecture does not need to be redesigned when introducing, replacing, or rotating a provider.
-
-In practice, the provider framework gives the surrounding application a concrete mechanism for cryptographic agility. The outer stack selects a provider
-by fixed cid, creates a provider instance, rotates or installs provider
-state, and then delegates encryption, decryption, and state
-serialization to the provider. The stack treats provider outputs as
-opaque except where the ABI explicitly defines common metadata or buffer
-conventions.
-
-The provider interface is intentionally broad enough to support multiple
-implementation classes, including:
-
-  - padded block ciphers
-
-  - non-padded stream-like ciphers
-
-  - AEAD ciphers
-
-  - asymmetric encryption providers
-
-
-A provider may define its own internal framing for ciphertext, shareable
-state, and private state, provided that it respects the common ABI,
-lifecycle, and buffer/output conventions documented here.
-
-The framework solves four practical problems:
-
-  - runtime selection of ciphers by **cid**
-
-  - provider-specific state generation and rotation
-
-  - transport of receiver-installable cryptographic state through
-    provider-defined serialized blobs
-
-  - decoupling of higher-level application framing from provider-specific details such as IVs, nonces, tags, padding behavior, and key blob formats.
-
-The provider ABI should therefore be understood as a stable developer
-contract for implementing new cryptographic provider modules.
-
-At the time of writing, the framework has been validated both
-conceptually and practically. At the conceptual level, the provider ABI
-and vtable have been designed to be sufficiently general-purpose to
-support heterogeneous cipher families and provider-specific framing,
-serialization, and state-management models without redesign of the outer
-stack. 
-
-At the practical level, this is no longer a purely theoretical architecture: the provider framework and the associated software have been implemented, exercised with multiple cipher families, and validated through end-to-end tests. As a result, the DVCO stack, on both the publisher and subscriber side, is now able to rotate not only cryptographic keys within a given provider, but also the cipher providers themselves. 
-
-In other words, the framework extends rotation from key material alone to the cipher layer, enabling practical cipher agility within a stable outer protocol.
-
-A final clarification is important. The purpose of this project is not
-to invent or standardize ciphers, but to design and implement a
-framework capable of hosting multiple ciphers in a manner that supports
-cryptographic agility.
-
-Consequently, the cipher implementations included in this project, even
-when functional and end-to-end validated, should be regarded primarily
-as instruments for validating the framework. Their purpose is to
-demonstrate that the provider model can accommodate heterogeneous cipher
-families under a stable ABI and outer protocol, rather than to present
-those implementations as authoritative cryptographic artifacts in their
-own right.
-
-The project team does not claim to be a team of cryptographers. For this
-reason, the implementations provided here are based on existing
-specifications, technical documentation, and available open-source code,
-and should be read in that context.
-
-Concrete provider implementations may depend on external cryptographic libraries 
-such as OpenSSL or other third-party components. Such dependencies are implementation-specific 
-and should be documented together with their corresponding build, runtime, and licensing 
-requirements.
-
-# Core Concepts
-
-## Provider metadata
-
-Each provider exports metadata through get_info(). This metadata
-describes:
-
-  - ABI compatibility
-
-  - provider identity and descriptive strings
-
-  - fixed provider selector **cid**
-
-  - provider category through **category_flags**
-
-  - integrity-check requirements through **capability_flags**
-
-  - padding expectations exposed to the upper layer
-
-The metadata is static for the provider implementation. In particular,
-**cid** is fixed per provider family and is not instance-specific
-runtime state.
-
-**category_flags** and **capability_flags** are separate provider-level
-bitmasks with distinct purposes. Neither is instance-specific state.
-
-**category_flags** identifies the provider's high-level operation model.
-At the current stage it distinguishes:
-
-  - symmetric providers
-
-  - asymmetric providers
-
-This allows tools and upper layers to interpret shareable/private material
-and select the appropriate test or benchmark path without changing the
-provider vtable.
-
-**capability_flags** is a 64-bit bitmask that communicates provider
-capabilities and operational requirements to the upper layer. In ABI 2.0,
-**CRAG_CAP_EXTERNAL_INTEGRITY_CHECK** specifies whether the upper layer
-must perform an additional integrity check after successful decryption:
-
-  - Set: the provider does not guarantee cryptographic plaintext integrity
-    verification; the upper layer MUST perform its configured external
-    integrity check before accepting the plaintext.
-
-  - Clear: successful decrypt() guarantees that the provider has
-    cryptographically verified plaintext integrity; verification failure
-    MUST cause decrypt() to fail.
-
-Unlike **category_flags**, **capability_flags** describes an actual
-provider guarantee or requirement, not an algorithm family. Providers
-in the same category may declare different capabilities. Every provider
-MUST explicitly initialize its capability flags according to its actual
-decryption behavior; an uninitialized or incompatible declaration must
-not be treated as an integrity guarantee.
-
-An external CRC or checksum may detect accidental corruption but does
-not provide cryptographic authentication. The detailed contract is
-specified under Provider Metadata Contract / Capability metadata.
-
-## Provider instance state
-
-A provider instance is represented by an opaque dvco\_cipher\_ctx\_t
-\*ctx.
-
-The context contains all provider-owned runtime states needed to perform
-operations such as:
-
-  - encrypt
-
-  - decrypt
-
-  - rotate
-
-  - serialize state
-
-  - deserialize state
-
-  - report errors
-
-The caller must treat **ctx** as opaque and must never inspect or modify
-its internals.
-
-## Shareable state
-
-The shareable blob is the serialized provider-defined state that can be
-propagated to another stack component so that the receiver can
-reconstruct the decryption state required for normal operation.
-
-The exact blob format is provider-defined.
-
-Typical contents may include:
-
-  - key material
-
-  - algorithm parameters
-
-  - mode-specific information
-
-  - any other provider state required by the receiver
-
-The shareable representation should contain what the remote side needs
-to reconstruct usable decryption state, excluding local-only information
-that must not be propagated.
-
-## Private state
-
-The private blob is the serialized provider-defined local state used for
-persistence, recovery, or implementation-defined local workflows.
-
-It is not automatically part of the DVCO wire protocol unless a higher
-layer explicitly decides to transport it.
-
-Depending on provider design, the private blob may:
-
-  - be identical to the shareable blob
-
-  - be a strict superset of the shareable blob
-
-  - contain local-only state not suitable for propagation
-
-## Provider-owned ciphertext framing
-
-Ciphertext emitted by encrypt() is provider-defined opaque output.
-
-The outer DVCO stack does not parse provider ciphertext and does not
-assume any universal layout. A provider may include internal framing
-such as:
-
-  - IV length + IV + ciphertext
-
-  - nonce length + nonce + ciphertext + tag
-
-  - fixed-length nonce prefix
-
-  - algorithm-specific header bytes
-
-The only required contract is that decrypt() must accept exactly the
-format emitted by the corresponding encrypt() implementation for that
-provider.
-
-# ABI Versioning and Common Types
-
-## ABI version
-
-The framework defines:
-
-  - DVCO\_CIPHER\_PROVIDER\_API\_VERSION\_MAJOR
-
-  - DVCO\_CIPHER\_PROVIDER\_API\_VERSION\_MINOR
-
-A provider reports its ABI version through get\_info().
-
-The versioning contract is:
-
-  - a major version mismatch indicates incompatible ABI contracts; providers
-    and callers with different major versions MUST NOT be mixed
-
-  - a minor version may describe backward-compatible additions, subject to
-    the documented ABI contract and the loader compatibility policy
-
-ABI 2.0 adds the 64-bit capability_flags member to
-dvco_cipher_provider_info_t. This changes the size and layout of the
-caller-allocated metadata structure and is not binary-compatible with ABI
-1.x. Providers, loaders, and callers must be rebuilt and deployed together
-against the ABI 2.0 definition before the new metadata is used.
-
-Compatibility limitation: the current plugin entry point returns a vtable,
-and the ABI version is reported only by get_info(). The entry point has no
-independent ABI-version negotiation parameter. Consequently, a loader cannot
-reliably reject an incompatible metadata layout before calling get_info()
-using this interface. In particular, an ABI 2.0 provider writing its larger
-metadata structure into an ABI 1.x caller's smaller allocation may corrupt
-memory before the caller can inspect abi_major.
-
-Therefore, a major-version check performed only after get_info() is not a
-sufficient protection against loading incompatible provider binaries. Until
-a pre-get_info() compatibility mechanism is introduced, the deployment must
-ensure that incompatible provider binaries are not loaded. ABI 2.0 metadata
-must only be trusted after the provider's compatibility and implementation
-have been established.
-
-## Return codes
-
-All provider functions return an integer status code using the common
-return code set:
-
-  - DVCO\_CP\_OK
-
-  - DVCO\_CP\_ERR\_GENERIC
-
-  - DVCO\_CP\_ERR\_INVALID\_ARG
-
-  - DVCO\_CP\_ERR\_BAD\_STATE
-
-  - DVCO\_CP\_ERR\_NOT\_SUPPORTED
-
-  - DVCO\_CP\_ERR\_ALLOC
-
-  - DVCO\_CP\_ERR\_BUFFER\_TOO\_SMALL
-
-  - DVCO\_CP\_ERR\_PARSE
-
-  - DVCO\_CP\_ERR\_CONFIG
-
-  - DVCO\_CP\_ERR\_CRYPTO
-
-These return codes should be used consistently.
-
-Recommended interpretation:
-
-  - INVALID\_ARG: NULL pointer, inconsistent arguments, malformed caller
-    usage
-
-  - BAD\_STATE: provider instance exists but is not in a usable state
-    for the requested operation
-
-  - NOT\_SUPPORTED: optional feature not supported by this provider
-
-  - ALLOC: allocation failure
-
-  - BUFFER\_TOO\_SMALL: caller-provided output buffer is insufficient
-
-  - PARSE: blob or ciphertext cannot be parsed as valid provider input
-
-  - CONFIG: configuration error or invalid provider-specific config
-    value
-
-  - CRYPTO: cryptographic failure, including authentication failure for
-    AEAD providers
-
-  - GENERIC: fallback only when a more specific code is not appropriate
-
-## Buffer helper
-
-Several ABI functions use dvco\_buf\_t:
-
-typedef struct dvco\_buf\_s {
-
-uint8\_t \*data;
-
-size\_t len;
-
-size\_t cap;
-
-} dvco\_buf\_t;
-
-Semantic meaning:
-
-  - **data**: output buffer pointer, or NULL for size query mode
-
-  - **len**: actual output length on success, or required length during
-    a size query / too-small condition
-
-  - **cap**: capacity of data
-
-The provider must not write beyond cap.
-
-# Provider Metadata Contract
-
-int (\*get\_info)(dvco\_cipher\_provider\_info\_t \*out\_info);
-
-## Purpose
-
-Returns provider metadata describing ABI compatibility and provider
-characteristics.
-
-## When it is called
-
-Typically by the loader during plugin discovery or registration, before
-any instance is created.
-
-## Inputs
-
-**out\_info**: caller-allocated output structure
-
-## Outputs
-
-On success, out\_info must be fully initialized with:
-
-  - abi\_major
-
-  - abi\_minor
-
-  - provider\_name
-
-  - provider\_version
-
-  - provider\_desc
-
-  - cid
-
-  - pad\_apply
-
-  - pad\_block\_size
-
-  - category\_flags
-
-  - capability\_flags
-
-## Required semantics
-
-The provider must return stable metadata for the implementation.
-
-On success, **out_info** must be fully initialized with the provider metadata required by the stack: ABI version (**abi_major**, **abi_minor**), descriptive identity fields (**provider_name**, **provider_version**, **provider_desc**), the fixed provider identifier (**cid**), and the padding contract exposed to the upper layer (**pad_apply**, **pad_block_size**), together with category and capability metadata (**category_flags**, **capability_flags**).
-
-The out_info structure itself (**dvco_cipher_provider_info_t**) is allocated by the caller and filled by the provider. The string fields provider_name, provider_version, and provider_desc are provider-owned read-only pointers, normally backed by static storage, and must remain valid for the lifetime of the provider implementation. The caller must treat these fields as immutable and must not modify or free them.
-
-**cid** is the fixed selector used by the stack to identify and resolve the corresponding cipher provider. It is provider-defined but fixed for that provider implementation, and it must remain consistent with the mapping logic used by the stack.
-
-**cid** is used as a compact fixed identifier to simplify the upper security protocol. By referring to providers through a stable numeric selector, the surrounding DVCO stack can resolve, install, and rotate providers without carrying more verbose algorithm descriptors in the protocol itself. The disadvantage of this choice is that **cid** values must be globally unique within the intended interoperability domain. As a consequence, some coordination among developers is required, since uniqueness of **cid** assignments is a governance constraint that cannot be guaranteed by the ABI alone.
-
-**category\_flags** is a bitmask describing the high-level provider category.
-It allows callers, tools, and upper layers to distinguish provider families
-whose serialized material and operation semantics may differ.
-
-For example, symmetric and asymmetric providers may both expose
-serialize_shareable(), serialize_private(), compare_shareable(), and
-compare_private(), but the meaning of the corresponding blobs may differ.
-
-For a symmetric provider, the shareable blob may contain material required
-to install equivalent decrypt-capable state in another context.
-
-For an asymmetric provider, the shareable blob may represent public material,
-while the private blob may represent private material that must remain local
-and protected.
-
-The caller must therefore interpret serialized material according to the
-provider category returned by get_info().
-
-The provider MUST explicitly assign **capability_flags** when populating
-**out_info**. It MUST NOT rely on an implicit zero value inherited from
-zero-initialization or from an older provider implementation. The declared
-bits must describe the actual behavior of the provider's decrypt() operation,
-not merely its algorithm name or category.
-
-For **CRAG_CAP_EXTERNAL_INTEGRITY_CHECK**, a set bit informs the upper layer
-that successful decrypt() does not guarantee cryptographic integrity of the
-plaintext and that an external integrity check is required before accepting
-it. A clear bit is an affirmative guarantee that decrypt() verifies plaintext
-integrity cryptographically and fails when verification does not succeed.
-
-The caller MUST interpret **capability_flags** only from compatible,
-validated ABI 2.0 provider metadata. It MUST apply the external integrity
-check when indicated, reject plaintext if that check fails, and MUST NOT
-infer an integrity guarantee from absent, incompatible, or untrusted metadata.
-As described under Capability metadata, a CRC or checksum provides corruption
-detection, not cryptographic authentication.
-
-## Padding metadata
-
-**pad\_apply** and **pad\_block\_size** define the padding contract
-between the provider and the upper layer.
-
-If **pad\_apply == true**, the upper layer is expected to apply padding
-using pad\_block\_size before handing plaintext to the provider, and the
-overall stack must remain consistent with that choice.
-
-If **pad\_apply == false**, the provider is responsible for operating
-directly on the incoming plaintext length without requiring outer-layer
-padding.
-
-Important: providers whose underlying crypto library performs internal
-mode padding should expose metadata consistent with the actual stack
-behavior. The metadata must describe what the upper layer must do, not
-merely what the cipher family does in theory.
-
-## Category metadata
-
-category\_flags is a bitmask.
-
-The current category flags are:
-
-  - CRAG\_PROVIDER\_CATEGORY\_SYMMETRIC
-
-  - CRAG\_PROVIDER\_CATEGORY\_ASYMMETRIC
-
-A provider must set exactly the category bits that describe its high-level
-operation model.
-
-
-## Capability metadata
-
-capability_flags is a 64-bit bitmask returned by get_info(). It is distinct
-from category_flags and communicates provider characteristics or operational
-requirements to the upper layer. The value is static metadata describing the
-provider's decryption contract, not a per-message verification result.
-
-The first defined flag is:
-
-    #define CRAG_CAP_EXTERNAL_INTEGRITY_CHECK (UINT64_C(1) << 0)
-
-The flag has the following meaning:
-
-  - Set: successful decrypt() does not itself guarantee cryptographic
-    integrity verification of the plaintext. The upper layer MUST perform
-    an external integrity check before accepting the plaintext.
-
-  - Clear: the provider guarantees cryptographic integrity verification on
-    successful decrypt(). A verification failure MUST cause decrypt() to
-    return an error; unauthenticated plaintext MUST NOT be accepted.
-
-An unset bit is not an "unspecified" state: for an ABI 2.0 provider whose
-metadata has been validated, clearing this bit is an affirmative integrity
-guarantee. Therefore, a zero-initialized capability_flags value is safe only
-for a provider that actually enforces that guarantee. Providers MUST
-explicitly assign capability_flags according to their implemented behavior;
-relying on default zero-initialization is not sufficient.
-
-The upper layer MUST interpret the flag only after obtaining valid metadata
-from a compatible provider. If the flag is set, a successful decrypt() call
-alone is insufficient to accept the plaintext: the configured external check
-MUST succeed first, and any failure MUST cause the plaintext to be rejected.
-If the flag is clear, successful decrypt() provides the declared
-cryptographic integrity guarantee and no additional integrity check is
-required by this metadata contract. A decrypt() error MUST always cause the
-plaintext to be rejected, regardless of the flag value.
-
-The flag does not prescribe the external checking algorithm. A CRC or
-checksum can detect accidental corruption, but is not a cryptographic
-message authentication mechanism and does not protect against deliberate
-modification by an attacker. Consequently, satisfying the external-check
-requirement with a CRC MUST NOT be interpreted as providing the same
-security guarantee as authenticated decryption. Applications requiring
-cryptographic authenticity must select a suitable authenticated mechanism.
-
-Callers MUST NOT infer that integrity is verified from missing, unreadable,
-unknown, or incompatible metadata. Unknown capability bits do not override
-the defined meaning of CRAG_CAP_EXTERNAL_INTEGRITY_CHECK; callers must
-handle unrecognized bits according to their compatibility policy rather
-than treating them as additional security guarantees.
-
-As the clear state carries an affirmative security guarantee, ABI 2.0
-providers must be reviewed and updated before upper layers rely on this
-flag. In particular, mere zero-initialization by an unmodified provider
-is not sufficient evidence of authenticated decryption.
-
-## Error conditions
-
-DVCO\_CP\_ERR\_INVALID\_ARG if out\_info == NULL
-
-# Lifecycle and State Model
-
-A provider instance typically moves through the following states:
-
-1.  created but inactive
-
-2.  activated by rotate() or deserialize\_shareable() or
-    deserialize\_private()
-
-3.  used for encrypt() and/or decrypt()
-
-4.  reset and reused
-
-5.  destroyed
-
-A provider may require explicit activation before use. In that model:
-
-  - **create()** allocates a context but does not yet make it
-    cryptographically usable
-
-  - **rotate()** generates fresh active state for publisher-side
-    encryption
-
-  - **deserialize\_shareable()** installs receiver-usable state from a
-    shareable blob
-
-  - **deserialize\_private()** installs local persisted state
-
-If the provider requires activation before first use, then
-**encrypt()**, **decrypt()**, and serialization functions should fail
-with DVCO\_CP\_ERR\_BAD\_STATE until valid active state exists.
-
-# Full Vtable reference (Cipher Provider Interface)
-
-## get\_info
-
-### Signature
-
-int (\*get\_info)(dvco\_cipher\_provider\_info\_t \*out\_info);
-
-### Purpose
-
-Return static provider metadata.
-
-### Caller responsibilities
-
-Allocate out\_info using the metadata structure defined by the supported
-provider ABI and pass a valid pointer.
-
-On successful return, read capability\_flags together with category\_flags
-and the remaining metadata. In particular, the caller MUST evaluate
-CRAG_CAP_EXTERNAL_INTEGRITY_CHECK before deciding whether decrypted plaintext
-requires external integrity verification. The caller MUST NOT infer an
-integrity guarantee from missing, unknown, or incompatible metadata.
-
-### Provider responsibilities
-
-Fully initialize out\_info on success, including capability\_flags, even
-when no capability bits are set. The provider MUST explicitly set
-CRAG_CAP_EXTERNAL_INTEGRITY_CHECK whenever successful decrypt() does not
-cryptographically verify plaintext integrity. The flag may be clear only when
-successful decrypt() guarantees integrity verification and failed verification
-returns an error without exposing unauthenticated plaintext.
-
-Report the ABI version corresponding to the implemented metadata structure.
-
-### Return values
-
-  - DVCO\_CP\_OK on success
-
-  - DVCO\_CP\_ERR\_INVALID\_ARG if out\_info == NULL
-
-## create
-
-### Signature
-
-int (\*create)(
-
-const dvco\_kv\_t \*cfg,
-
-size\_t cfg\_count,
-
-dvco\_cipher\_ctx\_t \*\*out\_ctx
-
+```c
+int dvco_cipher_provider_get_api(
+    const dvco_cipher_provider_api_t **out_api
 );
 
-### Purpose
-
-The **create** instantiates a provider-owned cipher context
-(dvco\_cipher\_ctx\_t) from a configuration key/value list
-(dvco\_kv\_t\[\]). The returned context is subsequently used with the
-provider’s vtable functions (encrypt, decrypt, reset, rotate, etc.) and
-must be destroyed via **destroy**.
-
-### When it is called
-
-When the stack needs a new provider instance.
-
-### Inputs
-
-  - cfg: optional array of key/value pairs
-
-  - cfg\_count: number of entries in cfg
-
-  - out\_ctx: output pointer receiving the new context
-
-### Configuration semantics
-
-The outer stack is configuration-format agnostic. It passes
-provider-specific key/value pairs but does not interpret them.
-
-The provider may:
-
-  - accept known keys
-
-  - reject invalid values
-
-  - ignore unknown keys
-
-  - reject unknown keys as a hard configuration error
-
-That choice should be documented by the provider.
-
-### Required success semantics
-
-On success, create() must:
-
-  - return DVCO\_CP\_OK
-
-  - set \*out\_ctx to a valid initialized context
-
-The context may still be inactive if the provider requires rotate() or
-deserialization before use.
-
-### Required failure semantics
-
-On failure, create() must:
-
-  - return a non-zero error code
-
-  - leave \*out\_ctx == NULL
-
-  - free all partially allocated resources before returning
-
-No partially constructed context may escape on failure.
-
-### Ownership
-
-The returned context is provider-owned opaque memory. The caller owns
-only the handle and must eventually call destroy().
-
-### Error conditions
-
-Typical cases:
-
-  - DVCO\_CP\_ERR\_INVALID\_ARG
-
-  - DVCO\_CP\_ERR\_ALLOC
-
-  - DVCO\_CP\_ERR\_CONFIG
-
-## destroy
-
-### Signature
-
-void (\*destroy)(dvco\_cipher\_ctx\_t \*ctx);
-
-### Purpose
-
-Destroy a provider instance and release all associated resources.
-
-### When it is called
-
-When the caller is done with the context.
-
-### Inputs
-
-  - **ctx**: provider instance or NULL
-
-### Required semantics
-
-The provider must:
-
-  - tolerate NULL
-
-  - release all owned resources
-
-  - wipe sensitive material where applicable before freeing memory
-
-After **destroy(ctx)**, the context is invalid and must not be reused.
-
-### Ownership
-
-After destroy, the caller must consider the handle dead.
-
-## reset
-
-### Signature
-
-int (\*reset)(dvco\_cipher\_ctx\_t \*ctx);
-
-### Purpose
-
-Reset provider runtime state without destroying the context.
-
-### When it is called
-
-When the stack wants to reuse the instance or clear transient runtime
-state.
-
-### Expected semantics
-
-This function is provider-defined but should be conservative and well
-documented.
-
-Typical acceptable meanings:
-
-  - clear transient state while keeping long-lived configuration
-
-  - clear error state
-
-  - return instance to a clean inactive state
-
-  - reset internal counters or nonces if such behavior is safe for the
-    provider design
-
-The exact post-reset state must be documented by the provider.
-
-### Recommendation
-
-A provider should not use reset() to silently generate new cryptographic
-state. That is the role of rotate().
-
-### Error Conditions
-
-  - DVCO\_CP\_ERR\_INVALID\_ARG if ctx == NULL
-
-  - DVCO\_CP\_ERR\_BAD\_STATE if reset is not valid in the current state
-
-## rotate
-
-\[rotate\]
-
-### Signature
-
-int (\*rotate)(dvco\_cipher\_ctx\_t \*ctx);
-
-### Purpose
-
-Generate and activate fresh provider state for subsequent encryption
-operations.
-
-### When it is called
-
-Typically on the publisher side when rotating key/state for the active
-stream.
-
-### Required semantics
-
-On success, rotate() must leave the provider in an active and usable
-state.
-
-After a successful rotate:
-
-  - encrypt() must be usable
-
-  - serialize\_shareable() must export the new shareable state
-
-  - serialize\_private() must export corresponding private state if
-    supported
-
-### Important design assumption
-
-rotate() is config-free after create().
-
-This means all provider configuration affecting rotation should already
-be stored in the context during create(). The stack should not need to
-pass a second config blob to rotate().
-
-### Freshness requirement
-
-rotate() must activate fresh cryptographic state appropriate for the
-provider. Depending on implementation this may include:
-
-  - a new symmetric key
-
-  - fresh seed material
-
-  - provider-specific rotation state
-
-  - any combination of the above
-
-### Failure semantics
-
-On failure, the provider should return a meaningful error and leave the
-context in a clearly defined state. Preferred behavior is:
-
-  - do not expose half-generated state
-
-  - either preserve the previously valid active state or transition to a
-    clearly inactive state
-
-  - ensure last\_error() reflects the failure when possible
-
-### Error conditions
-
-Typical cases:
-
-  - DVCO\_CP\_ERR\_INVALID\_ARG
-
-  - DVCO\_CP\_ERR\_BAD\_STATE
-
-  - DVCO\_CP\_ERR\_CRYPTO
-
-## serialize\_shareable
-
-### Signature
-
-int (\*serialize\_shareable)(
-
-dvco\_cipher\_ctx\_t \*ctx,
-
-dvco\_buf\_t \*out
-
+#define DVCO_CIPHER_PROVIDER_GET_API_SYMBOL "dvco_cipher_provider_get_api"
+
+typedef int (*dvco_cipher_provider_get_api_fn)(
+    const dvco_cipher_provider_api_t **out_api
+);
+```
+
+The entry point must validate `out_api`, return `DVCO_CP_OK` on success or a
+non-OK status on failure, and supply a stable, static provider vtable through the
+output pointer. The loader resolves the **exact** exported symbol indicated by
+`DVCO_CIPHER_PROVIDER_GET_API_SYMBOL`. The version-negotiation limitation above
+applies even when this symbol is found successfully.
+
+## 5. Common types, return codes, and utilities
+
+### Common public types
+
+The ABI defines the following types:
+
+```c
+typedef uint16_t dvco_selector_t;
+typedef struct dvco_cipher_ctx_s dvco_cipher_ctx_t;
+
+typedef struct dvco_kv_s {
+    const char *key;
+    const char *value;
+} dvco_kv_t;
+
+typedef struct dvco_buf_s {
+    uint8_t *data;
+    size_t   len;
+    size_t   cap;
+} dvco_buf_t;
+```
+
+`dvco_selector_t` is a 16-bit unsigned integer used for provider CID. 
+`dvco_kv_t` carries a caller-owned provider-specific configuration key/value pair. 
+`create()` accepts an optional array of configuration parameters. 
+Each provider implementation defines which parameters are supported and how unknown parameters are handled.
+
+
+`dvco_buf_t` is a structure used to manage output buffers. It contains three fields:
+- `data`: pointer to the output buffer.
+- `cap`: total capacity of the buffer, in bytes.
+- `len`: number of bytes written, or the required buffer size when querying.
+The caller can set `data = NULL` to query the required buffer size before allocating memory. The provider must never write beyond `cap`.
+
+For details on how providers report the required buffer size and write their output, see
+[§8](#8-cross-cutting-operational-and-security-contracts).
+
+### Return codes
+
+```c
+typedef enum dvco_cp_rc_e {
+    DVCO_CP_OK                       = 0,
+    DVCO_CP_ERR_GENERIC              = 1,
+    DVCO_CP_ERR_INVALID_ARG          = 2,
+    DVCO_CP_ERR_BAD_STATE            = 3,
+    DVCO_CP_ERR_NOT_SUPPORTED        = 4,
+    DVCO_CP_ERR_ALLOC                = 5,
+    DVCO_CP_ERR_BUFFER_TOO_SMALL     = 6,
+    DVCO_CP_ERR_PARSE                = 7,
+    DVCO_CP_ERR_CONFIG               = 8,
+    DVCO_CP_ERR_CRYPTO               = 9
+} dvco_cp_rc_t;
+```
+
+
+| Code suffix | Meaning / usual trigger |
+|---|---|
+| `OK` | Successful operation. |
+| `GENERIC` | Fallback when no more specific status applies. |
+| `INVALID_ARG` | Invalid pointer, inconsistent length/pointer pair, or incorrect API use. |
+| `BAD_STATE` | Valid call, but required operational or serialized state is unavailable. |
+| `NOT_SUPPORTED` | The provider does not implement an optional feature or rejects an unsupported mode such as AAD. |
+| `ALLOC` | Memory allocation failed. |
+| `BUFFER_TOO_SMALL` | Caller output capacity is insufficient; report required length. |
+| `PARSE` | Malformed shareable/private blob or ciphertext framing. |
+| `CONFIG` | Invalid provider-specific configuration or incompatible configuration combination. |
+| `CRYPTO` | Cryptographic operation, randomness generation, padding verification, or authenticated decryption failed. |
+
+
+
+### Framework keyfield utilities (not vtable methods)
+
+```c
+int dvco_cp_build_keyfield_payload(
+    dvco_selector_t cid,
+    const uint8_t *opaque,
+    size_t opaque_len,
+    dvco_buf_t *out
 );
 
-### Purpose
-
-Serialize the provider-defined shareable blob.
-
-### When it is called
-
-When the stack needs the transportable representation of the current
-provider state.
-
-### Output semantics
-
-The blob format is provider-defined and opaque to the outer stack.
-
-### State requirements
-
-If the provider is not active or does not have serializable shareable
-state, this should fail with DVCO\_CP\_ERR\_BAD\_STATE.
-
-### Two-call sizing convention
-
-This function must support the standard two-call pattern:
-
-1.  caller passes out-\>data == NULL
-
-2.  provider returns DVCO\_CP\_OK and sets out-\>len to the required
-    size
-
-3.  caller allocates a buffer of at least that size
-
-4.  caller calls again with out-\>data \!= NULL, out-\>cap set
-
-5.  provider writes the blob and sets out-\>len to actual output size
-
-If out-\>cap is too small, the provider must:
-
-set out-\>len to required size
-
-return DVCO\_CP\_ERR\_BUFFER\_TOO\_SMALL
-
-### Error conditions
-
-Typical cases:
-
-  - DVCO\_CP\_ERR\_INVALID\_ARG
-
-  - DVCO\_CP\_ERR\_BAD\_STATE
-
-  - DVCO\_CP\_ERR\_BUFFER\_TOO\_SMALL
-
-## deserialize\_shareable
-
-### Signature
-
-int (\*deserialize\_shareable)(
-
-dvco\_cipher\_ctx\_t \*ctx,
-
-const uint8\_t \*in\_data,
-
-size\_t in\_len
-
+int dvco_cp_parse_keyfield_payload(
+    const uint8_t *in_data,
+    size_t in_len,
+    dvco_selector_t *out_cid,
+    const uint8_t **out_opaque,
+    size_t *out_opaque_len
 );
+```
 
-### Purpose
 
-Install provider state from a shareable blob.
+These utilities build and parse a binary field containing a provider CID followed by provider-defined data:
 
-#### Important note: shareable blob as decrypt-state source of truth
+`[CID:2][opaque:N]`
 
-Note: `deserialize_shareable()` is the subscriber-side source of truth for the active decrypt state. The subscriber provider may be instantiated with a local configuration string, but once a shareable blob is deserialized, the provider must install the effective cryptographic state carried by that blob, replacing any previously active decrypt state created by `create()`, `reset()`, `rotate()`, or a previous deserialization.
+The CID occupies 2 bytes in big-endian order. The remaining bytes contain data whose format is defined by the provider. No IID is included.
 
-The shareable blob does not need to contain the original publisher configuration string. Its purpose is different: it must carry the effective provider state required by the subscriber to decrypt payloads produced with the corresponding active key.
+- **`dvco_cp_build_keyfield_payload()`:** Combines the CID and opaque data into an output buffer. The required size is `2 + opaque_len`. Supports the standard two-call buffer sizing convention. Returns `DVCO_CP_ERR_INVALID_ARG` for invalid arguments or length overflow, and `DVCO_CP_ERR_BUFFER_TOO_SMALL` if the output buffer is insufficient. `opaque` may be `NULL` only when `opaque_len == 0`.
 
-For example, an AES-family provider may serialize the active key as `[key_len_be:2][key]`. In that case, the subscriber does not need the publisher's original `keybits` option. It derives the effective AES key size directly from `key_len`: 16 bytes means AES-128, 24 bytes means AES-192, and 32 bytes means AES-256. This remains true even if the subscriber provider was created with a different local `keybits` preference.
+- **`dvco_cp_parse_keyfield_payload()`:** Extracts the CID and returns a pointer to the opaque data. The input must contain at least 2 bytes. Returns `DVCO_CP_ERR_PARSE` if it is too short, or `DVCO_CP_ERR_INVALID_ARG` for invalid pointers. No memory is allocated or copied: the returned pointer refers directly to the original input buffer.
 
-Publisher and subscriber configurations therefore do not need to match in local generation preferences such as `keybits` or fixed initial `key`. What must match is the provider identity and format contract: the same `cid`, compatible provider implementation, compatible ABI, compatible shareable serialization format, and compatible ciphertext framing.
 
+## 6. Provider metadata contract
 
-### When it is called
 
-Typically on the subscriber side after receiving or looking up the
-shareable representation associated with a key installation event.
+`get_info()` fills the caller-provided `dvco_cipher_provider_info_t` structure with the following metadata:
 
-### Required semantics
+```c
+typedef struct dvco_cipher_provider_info_s {
+    uint32_t abi_major;
+    uint32_t abi_minor;
+    const char *provider_name;
+    const char *provider_version;
+    const char *provider_desc;
+    dvco_selector_t cid;
+    bool   pad_apply;
+    size_t pad_block_size;
+    uint16_t category_flags;
+    uint64_t capability_flags;
+} dvco_cipher_provider_info_t;
+```
 
-On success, the provider must reconstruct a usable state from the input
-blob.
+On success, all fields must be initialized. The three string fields belong to the provider and must remain valid for its lifetime. The caller must not modify or free them.
 
-After successful deserialize\_shareable(), the context should be ready
-for at least:
+The `cid` must be unique within the interoperability domain. CRAG does not assign CIDs automatically.
 
-  - decrypt()
+### Category flags
 
-  - compare\_shareable()
+`category_flags` is a `uint16_t` bitmask describing the provider's **operation
+model**, distinct from its security guarantees:
 
-  - serialize\_shareable()
+```c
+#define CRAG_PROVIDER_CATEGORY_MASK         0x00FFu
+#define CRAG_PROVIDER_CATEGORY_VARIANT_MASK 0xFF00u
+#define CRAG_PROVIDER_CATEGORY_UNSPECIFIED  0x0000u
+#define CRAG_PROVIDER_CATEGORY_SYMMETRIC    0x0001u
+#define CRAG_PROVIDER_CATEGORY_ASYMMETRIC   0x0002u
+```
 
-Depending on provider design it may also be valid for encrypt().
 
-### Blob format
+The lower 8 bits of `category_flags` identify the provider category (`SYMMETRIC`, `ASYMMETRIC`, or `UNSPECIFIED`). The upper 8 bits are reserved for variants whose meaning is not defined by the ABI. Current providers do not use these variant bits.
 
-The blob format is provider-defined. The provider must validate
-structure, lengths, and semantic consistency before accepting it.
+Each provider must declare the category that matches its implementation.
 
-### Local configuration preservation
 
-When deserializing shareable state, provider implementations should
-avoid overwriting unrelated local preferences stored in the context
-unless that overwrite is part of the documented provider contract.
+### Capability flags and integrity guarantee
 
-### Error conditions
+`capability_flags` is a **64-bit provider-level bitmask** describing
+characteristics and obligations; it is not a per-message authentication result.
+ABI 2.0 defines:
 
-Typical cases:
+```c
+#define CRAG_CAP_EXTERNAL_INTEGRITY_CHECK (UINT64_C(1) << 0)
+```
 
-  - DVCO\_CP\_ERR\_INVALID\_ARG
 
-  - DVCO\_CP\_ERR\_PARSE
+The `CRAG_CAP_EXTERNAL_INTEGRITY_CHECK` flag determines how the caller must handle decrypted plaintext:
 
-  - DVCO\_CP\_ERR\_BAD\_STATE
+- **Set:** the provider does not guarantee cryptographic integrity verification. The caller **MUST** perform an external integrity check before accepting or processing the plaintext and reject it if the check fails.
+- **Clear:** successful `decrypt()` guarantees that the provider has cryptographically verified plaintext integrity. Authentication failures **MUST** cause decryption to fail without exposing unauthenticated plaintext.
 
-## compare\_shareable
+Every provider **MUST explicitly initialize `capability_flags`**, even when its value is zero. The flag must reflect the provider's actual behavior, not assumptions based on the cipher algorithm or category.
 
-### Signature
+The caller **MUST** interpret these flags only when using compatible, trusted ABI 2.0 metadata. Unknown capability bits provide no additional security guarantees. Any `decrypt()` failure requires plaintext rejection.
 
-int (\*compare\_shareable)(
+**Important:** CRCs and checksums detect accidental corruption but do not provide cryptographic authentication. They cannot replace authentication or override a cryptographic verification failure.
 
-dvco\_cipher\_ctx\_t \*ctx,
 
-const uint8\_t \*blob,
 
-size\_t blob\_len
+### Padding metadata
 
-);
+`pad_apply` and `pad_block_size` tell the host application whether it must handle plaintext padding:
 
-### Purpose
+- **`pad_apply == true`:** the host must apply PKCS#7 padding before `encrypt()` and remove it after `decrypt()`, using the block size specified by `pad_block_size`.
+- **`pad_apply == false`:** the host must not apply external padding. The provider handles input according to its implementation, which may include internal padding.
 
-Check whether a given shareable blob matches the currently installed
-provider state.
+These fields must reflect the actual padding behavior of the provider.
 
-### When it is called
+## 7. Complete vtable and function contracts
 
-Useful for validation, duplicate detection, consistency checks, or test
-harness verification.
+The full `dvco_cipher_provider_api_t` interface in `cipher_provider.h` consists of
+**14 methods**. The declarations below reproduce the published method signatures
+and order; there is no separate per-instance provider-specific vtable layout.
 
-### Required semantics
+```c
+typedef struct dvco_cipher_provider_api_s {
+    int (*get_info)(dvco_cipher_provider_info_t *out_info);
 
-The provider should:
+    int (*create)(
+        const dvco_kv_t *cfg,
+        size_t cfg_count,
+        dvco_cipher_ctx_t **out_ctx
+    );
+    void (*destroy)(dvco_cipher_ctx_t *ctx);
+    int (*reset)(dvco_cipher_ctx_t *ctx);
+    int (*rotate)(dvco_cipher_ctx_t *ctx);
+
+    int (*serialize_shareable)(dvco_cipher_ctx_t *ctx, dvco_buf_t *out);
+    int (*deserialize_shareable)(
+        dvco_cipher_ctx_t *ctx, const uint8_t *in_data, size_t in_len
+    );
+    int (*compare_shareable)(
+        dvco_cipher_ctx_t *ctx, const uint8_t *blob, size_t blob_len
+    );
+
+    int (*serialize_private)(dvco_cipher_ctx_t *ctx, dvco_buf_t *out);
+    int (*deserialize_private)(
+        dvco_cipher_ctx_t *ctx, const uint8_t *in_data, size_t in_len
+    );
+    int (*compare_private)(
+        dvco_cipher_ctx_t *ctx, const uint8_t *blob, size_t blob_len
+    );
+
+    int (*encrypt)(
+        dvco_cipher_ctx_t *ctx,
+        const uint8_t *in_data, size_t in_len,
+        const uint8_t *aad, size_t aad_len,
+        dvco_buf_t *out
+    );
+    int (*decrypt)(
+        dvco_cipher_ctx_t *ctx,
+        const uint8_t *in_data, size_t in_len,
+        const uint8_t *aad, size_t aad_len,
+        dvco_buf_t *out
+    );
+
+    const char *(*last_error)(dvco_cipher_ctx_t *ctx);
+} dvco_cipher_provider_api_t;
+```
+
+Method-specific responsibilities follow. The [cross-cutting
+contracts](#8-cross-cutting-operational-and-security-contracts) for buffers,
+framing, reusable state, AAD, padding, integrity, and error classification apply
+to these methods without being repeated at every entry.
+
+
+### 7.1 `get_info()` — provider metadata
+
+- Fills the caller-provided `dvco_cipher_provider_info_t` structure with provider metadata. It can be called without creating a provider instance.
+- On success, returns `DVCO_CP_OK` and initializes all metadata fields, including explicitly setting `capability_flags`. Returns `DVCO_CP_ERR_INVALID_ARG` if `out_info == NULL`.
+
+For metadata fields and their interpretation, see [§6](#6-provider-metadata-contract).
+
+### 7.2 `create()` — context creation
+
+- **Inputs:** optional caller-owned `cfg` array of `dvco_kv_t`, `cfg_count`, and
+  `out_ctx` receiving the opaque context. `cfg == NULL` is valid for zero entries.
+- **Configuration:** the host passes key/value settings without interpreting them.
+  Each provider documents recognized keys, invalid values, and whether unknown
+  keys are ignored or rejected.
+- **On success:** return `DVCO_CP_OK` and assign a valid, initialized context to
+  `*out_ctx`. It may remain inactive pending `rotate()` or appropriate
+  deserialization.
+- **On failure:** return a non-OK code, leave `*out_ctx == NULL`, and release any
+  partial allocation. A partially constructed context must not escape.
+- **Ownership:** the caller holds an opaque provider-owned instance handle and
+  must eventually invoke `destroy()`.
+- **Typical errors:** `INVALID_ARG`, `ALLOC`, `CONFIG`.
+
+### 7.3 `destroy()` — cleanup
+
+- Accepts `ctx`, including `NULL`; must tolerate `NULL`.
+- Releases all provider-owned resources and wipes sensitive cryptographic material
+  where appropriate before freeing it.
+- Returns `void`. A destroyed handle is invalid and must never be reused.
+
+### 7.4 `reset()` — instance reset
+
+- Resets provider-defined runtime state without destroying the context. A provider
+  may clear errors or transient state, reset safely managed counters, or
+  transition to a documented inactive/clean state while retaining configuration.
+- The **exact post-reset state must be documented**. Reset should be conservative;
+  it should not silently generate fresh cryptographic state, which belongs to
+  `rotate()`.
+- Typical errors: `INVALID_ARG` for `ctx == NULL`; `BAD_STATE` when the reset is
+  not valid in the current state.
+
+### 7.5 `rotate()` — fresh activation
+
+- Accepts **only `ctx`**: all rotation configuration is resolved by `create()`.
+  There are no rotation-time key/value arguments.
+- Generates and activates fresh cryptographic state appropriate to the provider:
+  for example a symmetric key, seed, asymmetric key pair, or other
+  provider-defined state.
+- On success, `encrypt()` must be usable; `serialize_shareable()` must export the
+  new corresponding shareable representation; supported `serialize_private()` must
+  export matching private state.
+- On failure, return an appropriate error and avoid exposing half-generated state.
+  Preferred behavior is to preserve the previous valid active state or transition
+  clearly to inactive state; report diagnostics when possible.
+- Typical errors: `INVALID_ARG`, `BAD_STATE`, `CRYPTO`.
+
+### 7.6 `serialize_shareable()` — export shareable state
+
+- Produces the provider-defined opaque shareable blob for the **state currently
+  installed**. The blob may be confidential even though its name is “shareable.”
+- Requires serializable shareable state; without it, should return `BAD_STATE`.
+- Must implement the standard `dvco_buf_t` two-call sizing pattern described in
+  [§8](#8-cross-cutting-operational-and-security-contracts).
+- Typical errors: `INVALID_ARG`, `BAD_STATE`, `BUFFER_TOO_SMALL`.
+
+
+### 7.7 `deserialize_shareable()` — install shareable state
+
+- Validates the input blob and installs the cryptographic state it contains. Invalid formats or lengths must be rejected.
+- The imported state determines which operations the instance can perform. For example, an RSA public key enables encryption but not decryption.
+- The imported key and parameters take precedence over local key-generation settings. `serialize_shareable()` and `compare_shareable()` should reflect the imported state.
+
+### 7.8 `compare_shareable()` — compare installed state
+
+- Parses and validates a candidate `blob[0..blob_len)` and compares it
+  **semantically** with the installed shareable state; this can support
+  validation, duplicate detection, and consistency checking.
+- Returns `DVCO_CP_OK` on a match and a non-OK code for malformed or nonmatching
+  content. Use `PARSE` for malformed/structurally inconsistent blobs. A
+  well-formed mismatch should use a documented, consistent non-OK result; if this
+  implementation uses `PARSE` for mismatch, document that choice.
+- Return `BAD_STATE` if no comparable shareable state is installed.
+
+### 7.9 `serialize_private()` — optional local export
+
+- Serializes provider-defined private state for persistence or recovery; the
+  representation may coincide with or differ entirely from shareable state.
+- Its *functionality* is optional: returning `DVCO_CP_ERR_NOT_SUPPORTED` is valid.
+  When implemented, it must follow the standard `dvco_buf_t` two-call sizing
+  contract. An unsupported operation has no size-query obligation.
+- Private data may contain secret keys or other local-only material and must be
+  handled accordingly.
+
+### 7.10 `deserialize_private()` — optional local import
+
+- Validates and installs private state from the supplied blob, yielding the
+  provider-defined usable state on success.
+- Its functionality is optional and may return `DVCO_CP_ERR_NOT_SUPPORTED`.
+- For RSA examples, this is the route for installing decrypt-capable private key
+  material; it is not equivalent to installing a public shareable blob.
+- Typical errors: `INVALID_ARG`, `PARSE`, `BAD_STATE`, `NOT_SUPPORTED`.
+
+### 7.11 `compare_private()` — optional private comparison
+
+- Checks semantic equivalence of a supplied private blob to the installed private
+  state, analogous to `compare_shareable()` but according to the private
+  serialization format.
+- The slot is part of ABI 2.0; an unimplemented feature may return
+  `DVCO_CP_ERR_NOT_SUPPORTED`.
+- Invalid or malformed blobs and missing comparison state should be handled
+  consistently with the provider's documented comparison/error policy.
+
+### 7.12 `encrypt()` — provider-owned ciphertext
+
+- `ctx` must have encryption-capable state: a symmetric key, an asymmetric public
+  key, or the provider's documented equivalent. Inactive state must be rejected.
+- `in_data`/`in_len` hold plaintext; `aad`/`aad_len` hold optional associated
+  data; `out` describes opaque ciphertext output. If `in_len > 0`, `in_data`
+  cannot be `NULL`.
+- The provider chooses the complete ciphertext representation, including any IV,
+  nonce, tag, tweak, mode header, or length encoding. The host must not rewrite
+  this format.
+- Must implement the common two-call output-sizing pattern and keep installed
+  state reusable after each call.
+- AAD handling must follow the provider's documented policy (supported, ignored by
+  design, or rejected with `NOT_SUPPORTED`); see
+  [§8](#8-cross-cutting-operational-and-security-contracts).
+- Typical errors: `INVALID_ARG`, `BAD_STATE`, `NOT_SUPPORTED`, `BUFFER_TOO_SMALL`,
+  `ALLOC`, `CRYPTO`.
+
+### 7.13 `decrypt()` — plaintext and verification
+
+- Requires decrypt-capable context state, such as a symmetric key or the
+  corresponding asymmetric private key. Input is the opaque ciphertext produced by
+  the same provider's `encrypt()`; `aad` is optional according to provider policy.
+- **Must accept exactly the provider-defined ciphertext format emitted by the
+  corresponding `encrypt()`**, without outer-layer reinterpretation or
+  normalization.
+- Must support the two-call `dvco_buf_t` sizing pattern. Sizing may conservatively
+  report an upper bound when validation, framing, or padding prevents knowing
+  final plaintext length in advance; a size query does **not** mean authentication
+  or decryption has succeeded.
+- Before accepting decrypted plaintext, the caller **MUST** follow the `CRAG_CAP_EXTERNAL_INTEGRITY_CHECK` requirements defined in [§6](#6-provider-metadata-contract).
+- For AEAD providers, `decrypt()` **MUST** return `DVCO_CP_ERR_CRYPTO` if authentication fails, including verification of supported AAD, and **MUST NOT** expose unauthenticated plaintext.
+
+### 7.14 `last_error()` — diagnostics
+
+- Returns the most recent context-specific, provider-owned **read-only**
+  diagnostic string, or `NULL` if none is available. The caller must not free or
+  modify it.
+- The string can be overwritten by later provider operations; providers should
+  update it on meaningful non-OK results whenever a context exists. Exact
+  thread-safety is provider-defined.
+- It cannot report a `create()` failure that happened before any context was
+  produced unless a provider separately implements an out-of-band diagnostic
+  mechanism.
+
+## 8. Cross-cutting operational and security contracts
+
+### 8.1 Buffer ownership and two-call sizing
+
+The following *implemented* output methods must support the standard sizing
+pattern: `serialize_shareable()`, `encrypt()`, `decrypt()`, and
+`serialize_private()` **when supported**. Private serialization may return
+`NOT_SUPPORTED`; the vtable slot remains present but an unsupported method has no
+sizing obligation.
+
+1. Initialize `dvco_buf_t out = {0}` and call the method with `out.data == NULL`.
+2. The method returns `DVCO_CP_OK` and sets `out.len` to the required size (for
+   `decrypt()`, potentially a safe upper bound).
+3. Allocate at least that many bytes, set `out.data` and `out.cap`, and call the
+   method again.
+4. On success, the method sets `out.len` to the actual bytes written.
+
+If `out.data != NULL` and `out.cap` is insufficient, the method must set `out.len`
+to the required capacity and return `DVCO_CP_ERR_BUFFER_TOO_SMALL`. It must never
+write beyond `out.cap`. The buffer belongs to the caller; the provider fills it
+but does not transfer ownership of the caller's allocation. Querying capacity is
+not proof of cryptographic success, valid framing, or successful authentication.
+Decrypt output and failure handling remain subject to
+[§7.13](#713-decrypt--plaintext-and-verification).
+
+### 8.2 Activation, reusable context, and serialization
+
+Operations must reject missing, inactive, or inappropriate state rather than
+accidentally using unrelated previously configured values. `rotate()` establishes
+fresh state for encryption; a deserializer establishes only the operation
+capability specified by its blob format. A public RSA shareable key never grants
+decryption. Supported serialization must accurately reflect the installed,
+effective state.
+
+`encrypt()` and `decrypt()` **must not consume or invalidate the installed
+cryptographic material**. Once a context has been made usable through `create()`,
+`rotate()`, `deserialize_shareable()`, or `deserialize_private()`, it must remain
+valid and reusable across subsequent operations without requiring the caller to
+reinstall keys or provider state after every message. The provider must
+encapsulate and safely manage any per-message counter, IV, nonce, tweak, temporary
+state, padding, or authentication work; before returning it must restore
+externally visible state or leave the instance in a valid reusable state.
+
+`serialize_shareable()` and `deserialize_shareable()` must agree on the
+provider-defined blob format, including its length encoding and effective
+cryptographic parameters. The same applies to the optional private-state pair.
+`compare_shareable()` and `compare_private()` should compare semantic equality,
+not merely assume raw blob byte identity when the format permits multiple
+representations of equivalent state. Providers must validate blob structure and
+lengths before installation or comparison.
+
+
+### 8.3 AAD handling
+
+AAD (Additional Authenticated Data) is optional. Each provider must document whether it supports AAD, ignores it, or rejects it with `DVCO_CP_ERR_NOT_SUPPORTED`. The same policy must apply to `encrypt()` and `decrypt()`.
+
+If `aad_len > 0`, the caller must provide a non-NULL `aad` pointer. Providers that authenticate AAD must reject decryption when the supplied AAD differs from the original. Providers that ignore AAD must not claim to authenticate it.
+
+### 8.4 Error-state and diagnostic policy
+
+On failure, providers must return an appropriate error code and must not report incomplete or 
+unauthenticated output as valid. Providers should clear sensitive data when appropriate and 
+provide useful diagnostics through `last_error()` when a context exists.
+
+---
+
+# III. Provider Implementation Guide
+
+## 9. Implementation checklist
+
+
+Use this checklist when implementing or reviewing a provider. The detailed contracts are documented in [Part II — Provider ABI Reference](#ii-provider-abi-reference).
+
+1. **Identity and metadata.** Choose a fixed, interoperably unique CID. Set
+   provider name/version/description and ABI 2.0. Fully initialize every
+   `get_info()` member, including `category_flags`, `capability_flags`,
+   `pad_apply`, and `pad_block_size`. Explicitly set
+   `CRAG_CAP_EXTERNAL_INTEGRITY_CHECK` when decryption does not cryptographically
+   verify integrity; clear it only when authentication failures are rejected and
+   no unauthenticated plaintext escapes.
+2. **Opaque instance.** Define the context behind `dvco_cipher_ctx_t`, containing
+   runtime cryptographic state, configuration resolved at `create()`, and
+   contextual diagnostics. Preserve the required creation/failure ownership
+   contract.
+3. **Activation.** Document whether `create()` is immediately operational or needs
+   `rotate()`/deserialization, and consistently reject inactive operations with
+   `BAD_STATE`.
+4. **Shareable serialization.** Document fields, lengths, key/parameter
+   representation, and intended recipient operation. Installing shareable state
+   must reconstruct its effective meaning from the blob alone; symmetric state may
+   enable decryption, asymmetric public state may enable encryption only.
+5. **Private serialization.** Specify whether it is supported and, if so, whether
+   its format is identical, related, or distinct from shareable material. Protect
+   private keys and other secrets and document persistence/recovery use.
+6. **Ciphertext framing and context reuse.** Document how IVs, nonces, tags,
+   tweaks, lengths, or other framing are represented. `decrypt()` must accept the
+   format emitted by `encrypt()`; neither operation may consume installed state or
+   require reinstalling material before the next message.
+7. **AAD.** State whether associated data is supported, intentionally ignored, or
+   rejected; follow the same policy for encryption and decryption and validate
+   supported AAD consistently.
+8. **Padding.** Make `pad_apply`/`pad_block_size` match real outer-layer
+   responsibilities and any underlying library behavior.
+9. **Output sizing.** Implement the `dvco_buf_t` two-call pattern and
+   `BUFFER_TOO_SMALL` for every supported output operation; report actual lengths
+   and never exceed capacity.
+10. **Input validation.** Check NULL pointers, length combinations, blob
+    structure, state prerequisites, and provider-specific algorithm constraints.
+    Distinguish invalid arguments, parsing, and cryptographic failures.
+11. **Sensitive-data cleanup.** Wipe secrets where appropriate; avoid leaks,
+    incomplete initialization, and publishing half-written state as success.
+12. **Diagnostics.** Maintain useful `last_error()` text on meaningful failures
+    when a context is available.
+13. **Interoperability and assurance.** Test the lifecycle, metadata,
+    serialization, comparison, sizing, malformed input, supported AAD, ciphertext
+    round-trips, authentication failures, and capability-driven upper-layer policy
+    described in [§10](#10-provider-classes-and-validation).
+
+## 10. Provider classes and validation
+
+### Class-specific implementation considerations
+
+| Provider class | Main choices and risks | Integrity capability requirement |
+|---|---|---|
+| **Padded block cipher** | Padding ownership, block size, IV framing, library-side padding, malformed framing and decryption behavior. | Set `CRAG_CAP_EXTERNAL_INTEGRITY_CHECK` unless successful decryption verifies integrity cryptographically. |
+| **Non-padded stream-like** | Nonce/IV format, approximate plaintext-to-ciphertext expansion, mode/counter behavior, absence of outer padding. | Set the flag unless successful decryption cryptographically verifies integrity. |
+| **AEAD** | Provider-owned nonce/tag framing; AAD policy; parsing vs authentication failure; plaintext must not be exposed if authentication fails. | Clear the flag **only if** `decrypt()` actually enforces cryptographic integrity before success; otherwise set it. |
+| **Asymmetric encryption** | Public shareable material versus private decrypt-capable state; key-generation/rotation; size or padding limits and any hybrid envelope framing. | Declare flags according to *actual* decryption integrity, including any authenticated hybrid component. |
+
+
+### Minimum validation matrix
+
+A provider should be tested at least for:
+
+- `get_info()` completeness, ABI 2.0, fixed CID, appropriate category and
+  explicitly initialized capability flags and padding metadata.
+- `create()` → `rotate()` → `serialize_shareable()` → `encrypt()`, including
+  repeated encryption on one active context.
+- **Symmetric:** create receiver → `deserialize_shareable()` → `decrypt()`, and
+  compare serialized shareable state.
+- **Asymmetric:** create/import public shareable key → `encrypt()`; independently
+  generate or import matching **private** state → `decrypt()`.
+- Supported private serialization/deserialization and `compare_private()`;
+  `NOT_SUPPORTED` behavior when functionality is intentionally absent.
+- Two-call output sizing, exact/upper-bound sizing as applicable, undersized
+  buffers, buffer ownership and no overrun.
+- Inactive-state failures, malformed shareable/private blobs, invalid framing,
+  invalid pointer/length pairs, and configuration rejection.
+- Ciphertext round-trips, interoperability between independently created contexts,
+  and valid repeated operations without forced key reinstallation.
+- Supported AAD round-trips and incorrect-AAD rejection; documented rejection or
+  ignoring of AAD where applicable.
+- For providers **clearing** `CRAG_CAP_EXTERNAL_INTEGRITY_CHECK`: tampered
+  ciphertext, invalid tags, and incorrect supported AAD must be rejected without
+  exposing usable plaintext.
+- For providers **setting** that flag: the consuming upper-layer path must
+  actually apply its external integrity check before accepting plaintext, and must
+  reject failure.
+- Any CRC/checksum is evaluated as accidental-corruption detection, **not** as a
+  substitute for cryptographic authentication.
+- Failure-path resource cleanup, sensitive-material handling, and useful error
+  diagnostics.
+
+Testing upper-layer enforcement requires access to the relevant consuming
+application; the provider library and test utilities alone cannot prove
+application acceptance policy. Tests of example cipher implementations also do not
+replace independent cryptographic review.
 
-  - parse and validate the incoming blob
-
-  - compare it against the current installed state
-
-  - return DVCO\_CP\_OK if it matches
-
-  - return a non-OK code if it does not match or cannot be parsed
-
-### Recommended mismatch behavior
-
-Use:
-
-  - DVCO\_CP\_ERR\_PARSE for malformed or structurally inconsistent blob
-    input
-
-  - a documented non-OK result for well-formed but non-matching content
-
-If mismatch is represented using PARSE in the current implementation,
-document that clearly and keep it consistent.
-
-### State requirements
-
-If no current comparable state is installed, return
-DVCO\_CP\_ERR\_BAD\_STATE.
-
-## serialize\_private
-
-### Signature
-
-int (\*serialize\_private)(
-
-dvco\_cipher\_ctx\_t \*ctx,
-
-dvco\_buf\_t \*out
-
-);
-
-### Purpose
-
-Serialize provider-defined private state for local persistence or
-recovery.
-
-### Support level
-
-Optional in v1. A provider may return DVCO\_CP\_ERR\_NOT\_SUPPORTED.
-
-### Semantics
-
-Uses the same dvco\_buf\_t contract and the same two-call sizing
-convention as serialize\_shareable().
-
-### Relationship to shareable
-
-The private blob may:
-
-  - equal the shareable blob
-
-  - include local-only state
-
-  - differ entirely in format
-
-This is provider-defined.
-
-## deserialize\_private
-
-### Signature
-
-int (\*deserialize\_private)(
-
-dvco\_cipher\_ctx\_t \*ctx,
-
-const uint8\_t \*in\_data,
-
-size\_t in\_len
-
-);
-
-### Purpose
-
-Install provider state from a private serialized representation.
-
-### Support level
-
-Optional in v1. A provider may return DVCO\_CP\_ERR\_NOT\_SUPPORTED.
-
-### Required semantics
-
-On success, the context must contain a usable provider state according
-to the provider’s documented lifecycle.
-
-### Error conditions
-
-Typical cases:
-
-  - DVCO\_CP\_ERR\_INVALID\_ARG
-
-  - DVCO\_CP\_ERR\_PARSE
-
-  - DVCO\_CP\_ERR\_BAD\_STATE
-
-  - DVCO\_CP\_ERR\_NOT\_SUPPORTED
-
-## compare\_private
-
-### Signature
-
-int (\*compare\_private)(
-
-dvco\_cipher\_ctx\_t \*ctx,
-
-const uint8\_t \*blob,
-
-size\_t blob\_len
-
-);
-
-### Purpose
-
-Compare a private blob against currently installed provider state.
-
-### Support level
-
-Optional in v1, consistent with private serialization support.
-
-### Required semantics
-
-Equivalent in spirit to compare\_shareable(), but against the
-private-state format.
-
-## encrypt
-
-### Signature
-
-int (\*encrypt)(
-
-dvco\_cipher\_ctx\_t \*ctx,
-
-const uint8\_t \*in\_data,
-
-size\_t in\_len,
-
-const uint8\_t \*aad,
-
-size\_t aad\_len,
-
-dvco\_buf\_t \*out
-
-);
-
-### Purpose
-
-Encrypt plaintext payload bytes and emit provider-defined opaque
-ciphertext output.
-
-### Inputs
-
-  - ctx: active provider context
-
-  - in\_data, in\_len: plaintext
-
-  - aad, aad\_len: optional associated data
-
-  - out: output buffer descriptor
-
-### State requirements
-
-The provider must reject encryption when the context is not in an active
-usable state.
-
-### Output semantics
-
-The provider owns the ciphertext framing. It may include internally:
-
-  - IV
-
-  - nonce
-
-  - tag
-
-  - mode-specific header fields
-
-  - any provider-defined per-message cryptographic metadata
-
-The outer layer must treat this output as opaque.
-
-### Two-call sizing convention
-
-encrypt() must support the same two-call sizing pattern as serialization
-functions.
-
-If out-\>data == NULL, the provider returns the required size in
-out-\>len.
-
-If out-\>cap is too small, the provider sets out-\>len to required size
-and returns DVCO\_CP\_ERR\_BUFFER\_TOO\_SMALL.
-
-### AAD semantics
-
-AAD is optional at the ABI level.
-
-A provider may:
-
-  - support AAD and require exact match during decrypt
-
-  - ignore AAD when unused by design
-
-  - reject non-NULL or non-zero AAD input with
-    DVCO\_CP\_ERR\_NOT\_SUPPORTED
-
-The provider must document which of these applies.
-
-### Input validation
-
-If in\_len \> 0, then in\_data must not be NULL.
-
-### Error conditions
-
-Typical cases:
-
-  - DVCO\_CP\_ERR\_INVALID\_ARG
-
-  - DVCO\_CP\_ERR\_BAD\_STATE
-
-  - DVCO\_CP\_ERR\_NOT\_SUPPORTED
-
-  - DVCO\_CP\_ERR\_BUFFER\_TOO\_SMALL
-
-  - DVCO\_CP\_ERR\_ALLOC
-
-  - DVCO\_CP\_ERR\_CRYPTO
-
-## decrypt
-
-### Signature
-
-int (\*decrypt)(
-
-dvco\_cipher\_ctx\_t \*ctx,
-
-const uint8\_t \*in\_data,
-
-size\_t in\_len,
-
-const uint8\_t \*aad,
-
-size\_t aad\_len,
-
-dvco\_buf\_t \*out
-
-);
-
-### Purpose
-
-Decrypt provider-defined opaque ciphertext bytes and emit plaintext
-payload.
-
-### Inputs
-
-  - ctx: provider context with installed usable state
-
-  - in\_data, in\_len: provider-defined ciphertext emitted by encrypt()
-
-  - aad, aad\_len: optional associated data if supported
-
-  - out: plaintext output buffer descriptor
-
-### Required contract
-
-decrypt() must accept exactly the format emitted by the corresponding
-provider’s encrypt().
-
-The outer stack must not reinterpret or normalize provider ciphertext
-before passing it to decrypt().
-
-A successful decrypt() call indicates that the provider completed its
-own decryption contract; it does not, by itself, establish that plaintext
-integrity has been verified. The upper layer MUST interpret successful
-decryption together with the provider's capability_flags metadata.
-
-If CRAG_CAP_EXTERNAL_INTEGRITY_CHECK is set, the upper layer MUST perform
-an external integrity check and MUST NOT accept or process the plaintext
-unless that check succeeds.
-
-If CRAG_CAP_EXTERNAL_INTEGRITY_CHECK is clear, the provider guarantees
-cryptographic integrity verification as part of decrypt(). Any failed
-verification MUST cause decrypt() to return an error and MUST NOT expose
-unauthenticated plaintext. The upper layer may accept the plaintext after
-successful decryption without an additional integrity check, provided
-the provider metadata has been validated.
-
-An external CRC or checksum may detect accidental corruption but does
-not provide cryptographic authentication.
-
-### Two-call sizing convention
-
-decrypt() should support the same two-call sizing pattern as encrypt()
-and serialization functions.
-
-For decryption, the size-query result may be a safe upper bound rather
-than an exact final plaintext length if the exact value depends on
-successful decryption and validation of input framing or padding. The
-provider should document whether the queried size is exact or an upper
-bound.
-
-### AAD semantics
-
-If the provider supports AAD, decrypt must validate it consistently with
-encrypt semantics.
-
-If the provider does not support AAD, it should reject unsupported AAD
-input with DVCO\_CP\_ERR\_NOT\_SUPPORTED.
-
-### AEAD authentication failures
-
-For AEAD providers, authentication or tag verification failure MUST
-return DVCO\_CP\_ERR\_CRYPTO. The provider MUST NOT expose plaintext
-on authentication failure, including when associated data (AAD) fails
-verification.
-
-An AEAD provider MUST clear CRAG_CAP_EXTERNAL_INTEGRITY_CHECK only when
-its decrypt() implementation actually verifies authentication before
-returning DVCO\_CP\_OK. If this guarantee is not provided, the flag
-MUST be set, regardless of the underlying cipher's AEAD classification.
-
-The upper layer MUST reject a message when decrypt() reports an
-authentication failure. An external integrity check, including CRC,
-MUST NOT be used to override or recover from that failure.
-
-### Error conditions
-
-Typical cases:
-
-  - DVCO\_CP\_ERR\_INVALID\_ARG
-
-  - DVCO\_CP\_ERR\_BAD\_STATE
-
-  - DVCO\_CP\_ERR\_NOT\_SUPPORTED
-
-  - DVCO\_CP\_ERR\_BUFFER\_TOO\_SMALL
-
-  - DVCO\_CP\_ERR\_PARSE
-
-  - DVCO\_CP\_ERR\_CRYPTO
-
-Use PARSE when the ciphertext framing itself is malformed.
-
-Use CRYPTO when cryptographic verification or decryption fails after
-successful parsing.
-
-## last\_error
-
-### Signature
-
-const char \*(\*last\_error)(dvco\_cipher\_ctx\_t \*ctx);
-
-### Purpose
-
-Return the most recent provider-specific diagnostic string for the given
-context.
-
-### Semantics
-
-The returned pointer is provider-owned and must be treated as read-only.
-
-The caller must not free it.
-
-The string may be overwritten by later provider operations.
-
-### Optionality
-
-This function may return NULL.
-
-### Recommendation
-
-Providers should update the last-error string whenever returning a
-meaningful non-OK status after a context exists.
-
-### Limitations
-
-last\_error(ctx) only works when a context exists. It cannot solve
-diagnostics for create() failures that occur before a context is
-returned unless the provider implements an additional out-of-band
-mechanism.
-
-# Buffer and Output Conventions
-
-The following functions must support the standard two-call sizing
-pattern:
-
-  - serialize\_shareable
-
-  - serialize\_private
-
-  - encrypt
-
-  - decrypt
-
-Recommended caller pattern:
-
-1.  initialize dvco\_buf\_t out = {0}
-
-2.  set out.data = NULL
-
-3.  call function to obtain out.len
-
-4.  allocate out.data with capacity at least out.len
-
-5.  set out.cap
-
-6.  call function again
-
-Provider obligations:
-
-  - if out-\>data == NULL, return required size in out-\>len
-
-  - if out-\>data \!= NULL and out-\>cap \< required, set out-\>len =
-    required and return DVCO\_CP\_ERR\_BUFFER\_TOO\_SMALL
-
-  - on success, set out-\>len to actual bytes written
-
-A provider must never write partial output beyond the valid range or
-beyond out-\>cap.
-
-# Shareable vs Private Semantics
-
-Provider authors must document clearly what their two serialization
-families mean.
-
-The exact semantics depend on the provider category returned by get_info()
-through category_flags.
-
-For symmetric providers, shareable material commonly represents the
-provider-defined material needed by another context to reconstruct usable
-decrypt state.
-
-For asymmetric providers, shareable material may represent public material,
-while private material may represent private provider-owned secret material.
-
-The framework does not impose one universal blob meaning across all provider
-categories. Instead, it requires each provider category and each provider
-implementation to document the meaning of its shareable and private formats.
-
-## Shareable means
-
-The serialized state that may be propagated to another DVCO component so
-that the receiver can reconstruct usable cryptographic state.
-
-Typical use cases:
-
-  - publisher to proxy or subscriber key propagation
-
-  - subscriber install path
-
-  - OOB / GETIDX retrieval workflows
-
-  - validation and comparison of propagated state
-
-## Private means
-
-The serialized state intended for local-only persistence, recovery, or
-internal workflows.
-
-Typical use cases:
-
-  - local checkpointing
-
-  - crash recovery
-
-  - provider-specific persistence not meant for distribution
-
-## Other considerations
-
-For some providers, the state needed by the receiver is exactly the full
-local state. In that case:
-
-  - serialize\_private == serialize\_shareable
-
-  - deserialize\_private == deserialize\_shareable
-
-  - compare\_private == compare\_shareable
-
-This is acceptable.
-
-For other providers, private state may contain:
-
-  - local-only seeds
-
-  - local preferences
-
-  - counters not meant to travel
-
-  - cached derived material
-
-  - information useful for local recovery but not required by receivers
-
-In such cases, the provider must keep the formats distinct and document
-the difference.
-
-## What subscriber install expects
-
-deserialize\_shareable() is the receiver-install contract.
-
-A provider author should assume that the subscriber will receive only
-the shareable blob and must reconstruct a usable decryption state from
-it.
-
-## What compare\_\* should verify
-
-compare\_shareable() and compare\_private() should verify semantic
-equivalence between the current installed state and the supplied
-serialized representation according to the provider-defined format.
-
-# Padding Contract
-
-Padding behavior is governed by provider metadata:
-
-  - pad\_apply
-
-  - pad\_block\_size
-
-This metadata tells the upper layer whether it must apply external
-padding before encryption.
-
-  - pad\_apply == true
-
-The provider expects the upper layer to apply padding using
-pad\_block\_size.
-
-Implications:
-
-plaintext handed to encrypt() is expected to already satisfy the
-provider’s block-size requirements
-
-the stack must apply and remove padding consistently outside the
-provider
-
-the provider should not silently depend on incompatible library-side
-implicit padding unless that behavior is fully aligned with the actual
-stack contract
-
-pad\_apply == false
-
-The upper layer must not apply external padding.
-
-Implications:
-
-stream ciphers and AEAD providers usually fall here
-
-providers with internal framing and variable ciphertext expansion
-usually fall here
-
-providers whose crypto library handles padding internally may also fall
-here if the outer stack must not pad
-
-## Provider responsibility
-
-The provider metadata must describe the actual upper-layer
-responsibility, not an abstract cipher-family property.
-
-This section is especially important because confusion about padding
-ownership leads to interoperability bugs.
-
-# Encrypt/Decrypt Contract
-
-The encrypt/decrypt pair is the most important provider contract.
-
-## Mandatory rule
-
-decrypt() must accept exactly what encrypt() emits.
-
-This includes all provider-specific framing choices.
-
-## Context reuse invariant
-
-encrypt() and decrypt() must not consume the provider material installed
-in the context.
-
-A context initialized through create(), rotate(), deserialize_shareable(),
-or deserialize_private() must remain valid and reusable after each
-encrypt() or decrypt() call.
-
-The caller must not be required to call deserialize_shareable(),
-deserialize_private(), rotate(), or any other material-installation
-function again after each encrypt() or decrypt() operation.
-
-If the underlying cipher implementation needs temporary state changes,
-counter updates, IV reconstruction, nonce handling, tweak handling,
-padding state, or any other per-operation mutation, that logic must be
-encapsulated inside the provider implementation.
-
-In particular, encrypt() and decrypt() may update internal temporary
-state while executing, but before returning they must either restore the
-externally visible context state or leave the context in a valid reusable
-state for subsequent operations.
-
-## Outer layer assumptions
-
-The outer layer assumes only that:
-
-ciphertext is opaque provider output
-
-output size follows the dvco\_buf\_t convention
-
-AAD semantics are provider-defined within the ABI
-
-shareable/private blobs are separate from ciphertext framing
-
-The upper layer must obtain capability_flags from the provider metadata
-returned by get_info() and use CRAG_CAP_EXTERNAL_INTEGRITY_CHECK to
-determine whether decrypted plaintext requires an additional integrity
-check before it can be accepted or processed.
-
-If CRAG_CAP_EXTERNAL_INTEGRITY_CHECK is set, successful decrypt() alone is
-not sufficient for plaintext acceptance. The upper layer MUST perform
-its external integrity check and MUST reject plaintext that fails it.
-If the flag is clear, successful decrypt() guarantees that the provider
-has cryptographically verified plaintext integrity; a verification
-failure MUST be reported by decrypt() as an error.
-
-The upper layer MUST NOT infer integrity guarantees solely from the
-provider category, cipher name, or the return of plaintext bytes. Missing
-or untrusted capability metadata MUST NOT be interpreted as assurance
-that integrity verification was performed.
-
-A CRC or checksum may serve as an external check against accidental
-corruption, but does not provide cryptographic authentication.
-
-## Other considerations
-
-Provider may include internally
-
-  - IV
-
-  - nonce
-
-  - authentication tag
-
-  - algorithm header bytes
-
-  - framing lengths
-
-  - mode identifiers if provider-defined
-
-## AAD behavior
-
-AAD is optional and provider-defined.
-
-A provider must clearly document whether it:
-
-  - supports AAD
-
-  - ignores AAD
-
-  - rejects AAD as unsupported
-
-## AEAD behavior
-
-For AEAD providers:
-
-  - nonce and tag may remain fully provider-internal
-
-  - decrypt must fail if authentication/tag verification fails
-
-  - failure should be reported as DVCO\_CP\_ERR\_CRYPTO
-
-  - no plaintext should be exposed on auth failure
-
-An AEAD provider may clear CRAG_CAP_EXTERNAL_INTEGRITY_CHECK only if its
-decrypt() implementation actually verifies the authentication tag (and
-AAD, when applicable) before reporting success or exposing plaintext.
-A provider that does not enforce that verification MUST set the flag,
-regardless of whether its underlying cipher is classified as AEAD.
-
-The upper layer MUST treat a decrypt() authentication failure as a
-rejected message. It MUST NOT attempt to accept or recover the plaintext
-by substituting an external CRC or checksum for the failed cryptographic
-verification.
-
-# Error Model and State Semantics
-
-A provider should maintain a clear distinction between the following
-classes of failures:
-
-## Invalid argument failures
-
-Caller used the API incorrectly.
-
-Examples:
-
-  - ctx == NULL
-
-  - out == NULL
-
-  - in\_data == NULL with non-zero input length
-
-Return:
-
-  - DVCO\_CP\_ERR\_INVALID\_ARG
-
-## Bad state failures
-
-The API call is valid, but the context is not in the right state.
-
-Examples:
-
-  - encrypt before rotate
-
-  - serialize without active state
-
-  - compare without installed state
-
-Return:
-
-  - DVCO\_CP\_ERR\_BAD\_STATE
-
-## Parse failures
-
-The input blob or ciphertext framing is malformed.
-
-Examples:
-
-  - too short
-
-  - invalid declared lengths
-
-  - structurally inconsistent framing
-
-Return:
-
-  - DVCO\_CP\_ERR\_PARSE
-
-## Config failures
-
-Provider-specific configuration is invalid.
-
-Examples:
-
-  - unsupported keybits value
-
-  - unknown mandatory config option
-
-  - inconsistent configuration combination
-
-Return:
-
-  - DVCO\_CP\_ERR\_CONFIG
-
-## Crypto failures
-
-Cryptographic processing failed despite structurally valid input.
-
-Examples:
-
-  - random generation failure
-
-  - decryption failure
-
-  - padding validation failure inside crypto engine
-
-  - AEAD authentication failure
-
-Return:
-
-  - DVCO\_CP\_ERR\_CRYPTO
-
-## Allocation failures
-
-Memory allocation failed.
-
-Return:
-
-  - DVCO\_CP\_ERR\_ALLOC
-
-  - Unsupported feature failures
-
-## Feature exists in ABI but not in this provider.
-
-Examples:
-
-  - AAD not supported
-
-  - private serialization not supported
-
-Return:
-
-  - DVCO\_CP\_ERR\_NOT\_SUPPORTED
-
-## last\_error guidance
-
-When a context exists, providers should set a short, stable, diagnostic
-error string on meaningful failures.
-
-The diagnostic string should help distinguish at least:
-
-  - config errors
-
-  - parse errors
-
-  - state errors
-
-  - crypto failures
-
-# Plugin Entry Point
-
-Each plugin shared library must export the canonical symbol:
-
-int dvco\_cipher\_provider\_get\_api(const
-dvco\_cipher\_provider\_api\_t \*\*out\_api);
-
-The exported function must:
-
-  - validate out\_api
-
-  - return DVCO\_CP\_OK on success
-
-  - return a non-OK code on failure
-
-  - expose a stable static vtable for the provider
-
-The symbol name must match:
-
-DVCO\_CIPHER\_PROVIDER\_GET\_API\_SYMBOL
-
-The loader resolves the provider entry point by the exact exported
-symbol name defined by DVCO\_CIPHER\_PROVIDER\_GET\_API\_SYMBOL;
-therefore the plugin must export that function under that exact name as
-shown here:
-
-\#define DVCO\_CIPHER\_PROVIDER\_GET\_API\_SYMBOL
-"dvco\_cipher\_provider\_get\_api"
-
-# Provider Implementation Checklist
-
-A developer implementing a new provider should follow this checklist.
-
-## Step 1: define provider identity
-
-  - choose and fix the provider cid
-
-  - define provider name, version, and description
-
-  - report correct ABI version
-
-  - fully initialize all fields returned by get_info(), including
-    category_flags, capability_flags, pad_apply, and pad_block_size
-
-  - explicitly set capability_flags according to the decrypt() integrity contract;
-    set CRAG_CAP_EXTERNAL_INTEGRITY_CHECK if successful decryption does not
-    cryptographically verify plaintext integrity
-
-  - clear CRAG_CAP_EXTERNAL_INTEGRITY_CHECK only when decrypt() rejects
-    failed integrity verification and never exposes unauthenticated plaintext
-
-## Step 2: define the provider context
-
-  - create an internal struct behind dvco\_cipher\_ctx\_t
-
-  - store all runtime cryptographic state there
-
-  - store provider config resolved at create time
-
-  - store diagnostics for last\_error()
-
-## Step 3: define activation semantics
-
-Decide clearly:
-
-  - is the context usable immediately after create()?
-
-  - or does it require rotate() or deserialization first?
-
-Document that choice and enforce it consistently with BAD\_STATE.
-
-## Step 4: define shareable format
-
-Specify exactly what goes into the shareable blob:
-
-  - key material
-
-  - parameters
-
-  - algorithm-specific state
-
-  - lengths and framing
-
-Ensure deserialize\_shareable() reconstructs usable state from that blob
-alone.
-
-## Step 5: define private format
-
-Decide whether private and shareable are:
-
-  - identical
-
-  - related but distinct
-
-  - completely different
-
-Document the reason.
-
-## Step 6: define ciphertext framing and context reuse
-
-Choose how encrypt() packages provider-owned per-message metadata such as:
-
-  - IV
-
-  - nonce
-
-  - authentication tag
-
-  - tweak material
-
-  - framing lengths
-
-  - algorithm-specific header fields
-
-The ciphertext format emitted by encrypt() is opaque to the caller.
-
-decrypt() must consume exactly the ciphertext format emitted by the
-corresponding encrypt() implementation.
-
-encrypt() and decrypt() must not consume or invalidate the provider
-material installed in the context.
-
-After each encrypt() or decrypt() call, the context must remain valid for
-subsequent operations without requiring the caller to call
-deserialize_shareable(), deserialize_private(), rotate(), or any other
-material-installation function again.
-
-If the underlying cipher implementation needs per-message state handling,
-such as IV reconstruction, nonce handling, tag validation, tweak handling,
-counter updates, or temporary state changes, that logic must be
-encapsulated inside the provider implementation.
-
-## Step 7: decide AAD policy
-
-Document one of:
-
-  - supported
-
-  - ignored by design
-
-  - rejected as unsupported
-
-Apply the same policy consistently in both encrypt() and decrypt().
-
-## Step 8: decide padding policy
-
-Set pad\_apply and pad\_block\_size to match actual stack
-responsibilities.
-
-Do not leave this ambiguous.
-
-## Step 9: implement two-call sizing correctly
-
-For serialize\_\*, encrypt(), and decrypt():
-
-  - support out-\>data == NULL
-
-  - set required out-\>len
-
-  - return BUFFER\_TOO\_SMALL correctly
-
-## Step 10: implement robust input validation
-
-Validate:
-
-  - NULL pointers
-
-  - length fields
-
-  - blob structure
-
-  - active state
-
-  - algorithm-specific constraints
-
-## Step 11: implement secure cleanup
-
-On failure paths and destroy paths:
-
-  - wipe sensitive key material where appropriate
-
-  - do not leak partially initialized contexts
-
-  - do not expose half-written state as success
-
-## Step 12: implement useful diagnostics
-
-Set last\_error() text on meaningful failures whenever a context exists.
-
-## Step 13: verify interoperability
-
-Test at minimum:
-
-  - create -\> rotate -\> serialize\_shareable -\> encrypt
-
-  - create -\> deserialize\_shareable -\> decrypt
-
-  - compare\_shareable against same blob
-
-  - serialize\_private / deserialize\_private if supported
-
-  - buffer sizing two-call pattern
-
-  - too-small buffer behavior
-
-  - inactive-state failures
-
-  - malformed blob parse failures
-
-  - ciphertext round-trip
-
-  - get_info() fully initializes every metadata field and reports ABI 2.0
-
-  - category_flags and capability_flags match the provider's actual behavior
-
-  - capability_flags drives the correct external integrity-check decision
-    in the upper layer
-
-  - providers that set CRAG_CAP_EXTERNAL_INTEGRITY_CHECK are handled by an
-    upper-layer path that performs the required external integrity check
-
-  - providers that clear CRAG_CAP_EXTERNAL_INTEGRITY_CHECK reject modified
-    ciphertext, invalid authentication tags, and incorrect AAD where supported;
-    authentication failure must not expose usable plaintext
-
-  - an external CRC/checksum is tested as corruption detection, not treated
-    as cryptographic authentication
-
-# Example Provider Classes
-
-## Padded block cipher provider
-
-Typical characteristics:
-
-  - block cipher mode
-
-  - may require or imply padding
-
-  - may include IV in ciphertext framing
-
-  - shareable blob typically includes keying material
-
-  - decrypt may fail on malformed framing or cryptographic failure
-
-Main documentation focus:
-
-  - who owns padding
-
-  - how IV is framed
-
-  - whether library-side padding is relied upon
-
-  - set CRAG_CAP_EXTERNAL_INTEGRITY_CHECK unless the provider
-    cryptographically verifies plaintext integrity during decryption
-
-## Non-padded stream-like provider
-
-Typical characteristics:
-
-  - no outer-layer padding
-
-  - ciphertext size roughly tracks plaintext size plus provider framing
-
-  - per-message nonce or IV embedded in ciphertext
-
-  - shareable blob usually contains keying material and provider state
-
-Main documentation focus:
-
-  - nonce/IV framing
-
-  - no padding assumptions
-
-  - exact decrypt acceptance contract
-
-  - set CRAG_CAP_EXTERNAL_INTEGRITY_CHECK unless the provider
-    cryptographically verifies plaintext integrity during decryption
-
-## AEAD provider
-
-Typical characteristics:
-
-  - no outer-layer padding
-
-  - ciphertext contains nonce and authentication tag in provider-defined
-    format
-
-  - decrypt may fail due to authentication failure
-
-  - AAD may be supported and must match exactly if used
-
-Main documentation focus:
-
-  - nonce/tag framing
-
-  - AAD semantics
-
-  - distinction between parse failure and auth failure
-
-  - no plaintext output on auth failure
-
-  - clear CRAG_CAP_EXTERNAL_INTEGRITY_CHECK only when decrypt()
-    verifies authentication and rejects unauthenticated plaintext
-
-## Asymmetric encryption provider
-
-Typical characteristics:
-
-  - uses distinct public and private material
-
-  - shareable material may represent public material
-
-  - private material may represent private decrypt-capable material
-
-  - ciphertext size may be constrained by key size, padding scheme, or
-    asymmetric algorithm limits
-
-  - encryption and decryption semantics may differ from symmetric providers
-
-Main documentation focus:
-
-  - meaning of shareable material
-
-  - meaning and protection requirements of private material
-
-  - maximum plaintext size
-
-  - ciphertext size and framing
-
-  - padding or encoding scheme
-
-  - whether rotate() generates a new key pair or activates existing material  
-
-  - declare CRAG_CAP_EXTERNAL_INTEGRITY_CHECK according to the actual
-    integrity guarantees of decrypt(), including any hybrid
-    authenticated-encryption scheme
-
-# Final Notes for Provider Authors
-
-The most important implementation rule is consistency.
-
-A provider is free to choose its own:
-
-  - shareable blob format
-
-  - private blob format
-
-  - ciphertext framing
-
-  - AAD policy
-
-  - internal state model
-
-But once chosen, these must remain internally coherent across:
-
-  - create
-
-  - rotate
-
-  - serialize
-
-  - deserialize
-
-  - encrypt
-
-  - decrypt
-
-  - compare
-
-  - destroy
-
-The DVCO core relies on the provider ABI to be stable, opaque, and
-predictable. A well-implemented provider is not one that merely performs its cryptographic operation, but one that makes lifecycle, state transitions, serialization, error handling, category semantics, and interoperability explicit and reliable.
