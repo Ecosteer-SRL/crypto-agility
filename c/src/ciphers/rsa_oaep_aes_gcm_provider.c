@@ -1,7 +1,12 @@
 // SPDX-FileCopyrightText: 2026 Daniel Grazioli (graz)
 // SPDX-FileCopyrightText: 2026 Ecosteer srl
 // SPDX-License-Identifier: MIT
-// ver: 2.0 2026-10-23
+// ver: 2.1 2026-12-07
+
+//  ver: 2.1
+//  Added AAD pointer/length validation in encrypt() and decrypt().
+//  Reject NULL AAD with nonzero length before output sizing
+//  and cryptographic processing.
 
 //  ver: 2.0
 //  capability_flag added
@@ -961,14 +966,15 @@ static int rsa_env_compare_private(
     return rc;
 }
 
-static int rsa_env_encrypt(
-    dvco_cipher_ctx_t *ctx,
-    const uint8_t *in_data,
-    size_t in_len,
-    const uint8_t *aad,
-    size_t aad_len,
-    dvco_buf_t *out
-) {
+static int rsa_env_encrypt
+(
+    dvco_cipher_ctx_t *ctx     // Provider instance context
+,   const uint8_t *in_data    // Input plaintext
+,   size_t in_len             // Input plaintext length in bytes
+,   const uint8_t *aad        // Additional authenticated data (optional)
+,   size_t aad_len            // AAD length in bytes
+,   dvco_buf_t *out           // Output ciphertext frame buffer or size query
+) {    
     rsa_env_cipher_ctx_t *r = rsa_env_ctx_from_opaque(ctx);
     uint8_t aes_key[DVCO_RSA_ENV_AES_KEY_LEN];
     uint8_t nonce[DVCO_RSA_ENV_GCM_NONCE_LEN];
@@ -992,6 +998,11 @@ static int rsa_env_encrypt(
 
     if ((in_len > 0u) && (in_data == NULL)) {
         rsa_env_set_error(r, "encrypt input is NULL");
+        return DVCO_CP_ERR_INVALID_ARG;
+    }
+
+    if ((aad_len > 0u) && (aad == NULL)) {
+        rsa_env_set_error(r, "encrypt AAD is NULL");
         return DVCO_CP_ERR_INVALID_ARG;
     }
 
@@ -1130,13 +1141,14 @@ done:
     return rc;
 }
 
-static int rsa_env_decrypt(
-    dvco_cipher_ctx_t *ctx,
-    const uint8_t *in_data,
-    size_t in_len,
-    const uint8_t *aad,
-    size_t aad_len,
-    dvco_buf_t *out
+static int rsa_env_decrypt
+(
+    dvco_cipher_ctx_t *ctx     // Provider instance context
+,   const uint8_t *in_data    // Input ciphertext frame
+,   size_t in_len             // Input ciphertext frame length in bytes
+,   const uint8_t *aad        // Additional authenticated data (optional)
+,   size_t aad_len            // AAD length in bytes
+,   dvco_buf_t *out           // Output plaintext buffer or size query
 ) {
     rsa_env_cipher_ctx_t *r = rsa_env_ctx_from_opaque(ctx);
     const uint8_t *p;
@@ -1167,6 +1179,11 @@ static int rsa_env_decrypt(
         rsa_env_set_error(r, "decrypt input is NULL");
         return DVCO_CP_ERR_INVALID_ARG;
     }
+
+    if ((aad_len > 0u) && (aad == NULL)) {
+        rsa_env_set_error(r, "decrypt AAD is NULL");
+        return DVCO_CP_ERR_INVALID_ARG;
+    }    
 
     if (in_len < DVCO_RSA_ENV_FRAME_HEADER_LEN) {
         rsa_env_set_error(r, "ciphertext frame too short");
