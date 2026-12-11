@@ -793,7 +793,9 @@ static const dvco_cipher_provider_api_t g_rsa_provider_api = {
     .compare_private       = rsa_compare_private,
     .encrypt               = rsa_encrypt,
     .decrypt               = rsa_decrypt,
-    .last_error            = rsa_last_error
+    .last_error            = rsa_last_error,
+    .encapsulate           = NULL,
+    .decapsulate           = NULL
 };
 
 // --------------------------------------------------------------------------

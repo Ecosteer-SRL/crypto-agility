@@ -1,6 +1,6 @@
 # auth:  graz
-# ver:   1.7
-# date:  07/05/2026
+# ver:   1.8
+# date:  11/12/2026
 #
 # Makefile for cipher providers, runtime-loading test infrastructure,
 # and runtime-loading benchmark infrastructure.
@@ -26,6 +26,11 @@ COMMON_INC_DIR := ./include
 COMMON_INC_CIPHERS_DIR := ./include/ciphers
 
 ASCON_AEAD128_SRC_DIR := $(COMMON_SRC_DIR)/externals/ascon/asconaead128_ref
+MLKEM_SRC_DIR := $(COMMON_SRC_DIR)/mlkem
+MLKEM_NATIVE_SRC_DIR := $(COMMON_SRC_DIR)/externals/mlkem-native/mlkem
+
+MLKEM_IFLAGS := -I$(MLKEM_SRC_DIR) -I$(MLKEM_NATIVE_SRC_DIR) \
+	-DMLK_CONFIG_FILE='"$(abspath $(MLKEM_SRC_DIR)/mlkem_native_config.h)"'
 
 BUILD_ROOT := build
 OBJDIR := $(BUILD_ROOT)/$(CFG)/obj
@@ -57,6 +62,7 @@ LDLIBS_CHACHA20_POLY1305_SO     := -lcrypto
 LDLIBS_BLOWFISH_ECB_SO          := -lcrypto
 LDLIBS_RSA_OAEP_SO              := -lcrypto
 LDLIBS_RSA_OAEP_AES_GCM_SO      := -lcrypto
+LDLIBS_MLKEM_SO                 := -lcrypto
 
 LDLIBS_RL_TOOL                  := -ldl
 
@@ -75,7 +81,8 @@ LIBS := \
 	libchacha20_poly1305_provider.so \
 	libblowfish_ecb_provider.so \
 	librsa_oaep_provider.so \
-	librsa_oaep_aes_gcm_provider.so
+	librsa_oaep_aes_gcm_provider.so \
+	libmlkem_provider.so
 
 OBJS_test_cipher_provider := \
 	$(OBJDIR)/test_cipher_provider.o \
@@ -124,6 +131,11 @@ OBJS_librsa_oaep_provider := \
 OBJS_librsa_oaep_aes_gcm_provider := \
 	$(OBJDIR)/rsa_oaep_aes_gcm_provider.o
 
+OBJS_libmlkem_provider := \
+	$(OBJDIR)/mlkem_provider.o \
+	$(OBJDIR)/mlkem_native_all.o \
+	$(OBJDIR)/mlkem_randombytes.o
+
 ALL_OBJS := \
 	$(OBJS_test_cipher_provider) \
 	$(OBJS_probe_cipher_provider) \
@@ -137,7 +149,8 @@ ALL_OBJS := \
 	$(OBJS_libchacha20_poly1305_provider) \
 	$(OBJS_libblowfish_ecb_provider) \
 	$(OBJS_librsa_oaep_provider) \
-	$(OBJS_librsa_oaep_aes_gcm_provider)
+	$(OBJS_librsa_oaep_aes_gcm_provider) \
+	$(OBJS_libmlkem_provider)
 
 ALL_DEPS := $(ALL_OBJS:.o=.d)
 
@@ -155,6 +168,7 @@ SO_libchacha20_poly1305_provider := $(LIBDIR)/libchacha20_poly1305_provider.so
 SO_libblowfish_ecb_provider := $(LIBDIR)/libblowfish_ecb_provider.so
 SO_librsa_oaep_provider := $(LIBDIR)/librsa_oaep_provider.so
 SO_librsa_oaep_aes_gcm_provider := $(LIBDIR)/librsa_oaep_aes_gcm_provider.so
+SO_libmlkem_provider := $(LIBDIR)/libmlkem_provider.so
 
 ALL_BINS := \
 	$(BIN_test_cipher_provider) \
@@ -171,7 +185,8 @@ ALL_LIBS := \
 	$(SO_libchacha20_poly1305_provider) \
 	$(SO_libblowfish_ecb_provider) \
 	$(SO_librsa_oaep_provider) \
-	$(SO_librsa_oaep_aes_gcm_provider)
+	$(SO_librsa_oaep_aes_gcm_provider) \
+	$(SO_libmlkem_provider)
 
 .PHONY: all build_cfg debug release callgrind clean clean_debug clean_release clean_callgrind
 
@@ -248,6 +263,18 @@ $(OBJDIR)/rsa_oaep_aes_gcm_provider.o: $(COMMON_SRC_DIR)/rsa_oaep_aes_gcm_provid
 	@mkdir -p $(@D)
 	$(CC) $(CFLAGS_COMMON) $(CFLAGS_CFG) -c $< -o $@
 
+$(OBJDIR)/mlkem_provider.o: $(COMMON_SRC_DIR)/mlkem_provider.c $(COMMON_INC_CIPHERS_DIR)/cipher_provider.h $(MLKEM_SRC_DIR)/mlkem_native_all.h $(MLKEM_SRC_DIR)/mlkem_native_config.h $(MLKEM_NATIVE_SRC_DIR)/mlkem_native.h
+	@mkdir -p $(@D)
+	$(CC) $(CFLAGS_COMMON) $(CFLAGS_CFG) $(MLKEM_IFLAGS) -c $< -o $@
+
+$(OBJDIR)/mlkem_native_all.o: $(MLKEM_SRC_DIR)/mlkem_native_all.c $(MLKEM_SRC_DIR)/mlkem_native_all.h $(MLKEM_SRC_DIR)/mlkem_native_config.h $(MLKEM_NATIVE_SRC_DIR)/mlkem_native.c $(MLKEM_NATIVE_SRC_DIR)/mlkem_native.h
+	@mkdir -p $(@D)
+	$(CC) $(CFLAGS_COMMON) $(CFLAGS_CFG) $(MLKEM_IFLAGS) -c $< -o $@
+
+$(OBJDIR)/mlkem_randombytes.o: $(MLKEM_SRC_DIR)/mlkem_randombytes.c
+	@mkdir -p $(@D)
+	$(CC) $(CFLAGS_COMMON) $(CFLAGS_CFG) -c $< -o $@
+
 $(OBJDIR)/dvco_padding.o: $(PADDING_SRC_DIR)/dvco_padding.c
 	@mkdir -p $(@D)
 	$(CC) $(CFLAGS_COMMON) $(CFLAGS_CFG) -c $< -o $@
@@ -291,6 +318,10 @@ $(SO_librsa_oaep_provider): $(OBJS_librsa_oaep_provider)
 $(SO_librsa_oaep_aes_gcm_provider): $(OBJS_librsa_oaep_aes_gcm_provider)
 	@mkdir -p $(@D)
 	$(CC) -shared -o $@ $^ $(LDLIBS_RSA_OAEP_AES_GCM_SO)
+
+$(SO_libmlkem_provider): $(OBJS_libmlkem_provider)
+	@mkdir -p $(@D)
+	$(CC) -shared -Wl,--no-undefined -o $@ $^ $(LDLIBS_MLKEM_SO)
 
 $(BIN_test_cipher_provider): $(OBJS_test_cipher_provider)
 	@mkdir -p $(@D)

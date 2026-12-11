@@ -1,0 +1,18 @@
+Project: mlkem-native
+Repository: https://github.com/pq-code-package/mlkem-native
+Version: v2.1.0
+Commit: 4d69d6b0358e678e3a694ea1bb8404a41770f68e
+Import date: 2026-12-11
+Imported content: mlkem/ and LICENSE
+Source modifications: none
+
+Additional files imported from examples/monolithic_build_multilevel/
+into c/src/ciphers/mlkem/:
+
+    mlkem_native_all.c
+    mlkem_native_all.h
+    mlkem_native_config.h
+
+Original copyright and licensing notices are retained.
+See LICENSE and the individual source file headers.
+

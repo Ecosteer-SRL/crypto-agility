@@ -2,8 +2,13 @@
 // SPDX-FileCopyrightText: 2026 Daniel Grazioli (graz)
 // SPDX-FileCopyrightText: 2026 Ecosteer srl
 // SPDX-License-Identifier: MIT
-// ver: 2.0
+// ver: 3.0
 
+
+// ver: 3.0
+// The cipher provider interface has been extended to support
+// Key Encapsulation Mechanisms (KEMs) through the encapsulate()
+// and decapsulate() functions.
 
 //  ver: 2.0
 //  The field capability_flag has been added to struct dvco_cipher_provider_info_s
@@ -40,7 +45,7 @@ extern "C" {
  * ABI / API VERSIONING
  * ========================= */
 
-#define DVCO_CIPHER_PROVIDER_API_VERSION_MAJOR 2u
+#define DVCO_CIPHER_PROVIDER_API_VERSION_MAJOR 3u
 #define DVCO_CIPHER_PROVIDER_API_VERSION_MINOR 0u
 
 /* =========================
@@ -360,6 +365,20 @@ typedef struct dvco_cipher_provider_api_s {
     const char *(*last_error)(
         dvco_cipher_ctx_t *ctx
     );
+
+    /* ---- Key Encapsulation Mechanisms (KEM) ---- */
+    int (*encapsulate)(
+        dvco_cipher_ctx_t *public_ctx,
+        dvco_buf_t        *out_kem_ciphertext,
+        dvco_buf_t        *out_shared_secret
+    );    
+
+    int (*decapsulate)(
+        dvco_cipher_ctx_t *private_ctx,
+        const uint8_t     *kem_ciphertext,
+        size_t             kem_ciphertext_len,
+        dvco_buf_t        *out_shared_secret
+    );    
 
 } dvco_cipher_provider_api_t;
 

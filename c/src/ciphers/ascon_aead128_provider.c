@@ -697,7 +697,9 @@ static const dvco_cipher_provider_api_t g_ascon_provider_api = {
     .compare_private       = ascon_compare_private,
     .encrypt               = ascon_encrypt,
     .decrypt               = ascon_decrypt,
-    .last_error            = ascon_last_error
+    .last_error            = ascon_last_error,
+    .encapsulate           = NULL,
+    .decapsulate           = NULL
 };
 
 int dvco_cipher_provider_get_api(const dvco_cipher_provider_api_t **out_api) {

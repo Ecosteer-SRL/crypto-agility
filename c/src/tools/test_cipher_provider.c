@@ -1,7 +1,10 @@
 // SPDX-FileCopyrightText: 2026 Daniel Grazioli (graz)
 // SPDX-FileCopyrightText: 2026 Ecosteer srl
 // SPDX-License-Identifier: MIT
-// ver: 2.0 2026-10-23
+// ver: 3.0 2026-12-11
+
+// ver: 3.0
+// Added a test procedure for Key Encapsulation Mechanisms (KEMs).
 
 //  ver: 2.0
 //  capability_flag added
@@ -268,6 +271,57 @@ static void usage(const char *prog)
     );
 }
 
+static int validate_provider_api
+(
+    const dvco_cipher_provider_api_t *api
+)
+{
+    if (api == NULL)
+    {
+        return DVCO_CP_ERR_INVALID_ARG;
+    }
+
+    /* Validate mandatory functions */
+    if (api->get_info == NULL ||
+        api->create == NULL ||
+        api->destroy == NULL ||
+        api->reset == NULL ||
+        api->rotate == NULL ||
+        api->serialize_shareable == NULL ||
+        api->deserialize_shareable == NULL ||
+        api->compare_shareable == NULL ||
+        api->serialize_private == NULL ||
+        api->deserialize_private == NULL ||
+        api->compare_private == NULL ||
+        api->last_error == NULL)
+    {
+        fprintf(stderr, "Provider API is incomplete\n");
+        return DVCO_CP_ERR_NOT_SUPPORTED;
+    }
+
+    /* Validate encryption operation pair */
+    if ((api->encrypt == NULL) != (api->decrypt == NULL))
+    {
+        fprintf(stderr, "Incomplete encrypt/decrypt pair\n");
+        return DVCO_CP_ERR_NOT_SUPPORTED;
+    }
+
+    /* Validate KEM operation pair */
+    if ((api->encapsulate == NULL) != (api->decapsulate == NULL))
+    {
+        fprintf(stderr, "Incomplete encapsulate/decapsulate pair\n");
+        return DVCO_CP_ERR_NOT_SUPPORTED;
+    }
+
+    /* At least one operation pair must be supported */
+    if (api->encrypt == NULL && api->encapsulate == NULL)
+    {
+        fprintf(stderr, "No supported cryptographic operations\n");
+        return DVCO_CP_ERR_NOT_SUPPORTED;
+    }
+
+    return DVCO_CP_OK;
+}
 
 static int parse_args(int argc, char **argv, app_cfg_t *cfg) 
 {
@@ -1141,6 +1195,436 @@ done:
     return result;
 }
 
+
+static int alloc_encapsulate_2call
+(
+    const dvco_cipher_provider_api_t *api,  // Provider vtable
+    dvco_cipher_ctx_t *ctx,                 // Public encapsulation context
+    uint8_t **out_ciphertext,               // Allocated KEM ciphertext buffer
+    size_t *out_ciphertext_len,             // KEM ciphertext length
+    uint8_t **out_secret,                   // Allocated shared secret buffer
+    size_t *out_secret_len                  // Shared secret length
+)
+{
+    dvco_buf_t ciphertext = {0};
+    dvco_buf_t secret = {0};
+    int rc;
+
+    if (api == NULL ||
+        api->encapsulate == NULL ||
+        ctx == NULL ||
+        out_ciphertext == NULL ||
+        out_ciphertext_len == NULL ||
+        out_secret == NULL ||
+        out_secret_len == NULL)
+    {
+        return DVCO_CP_ERR_INVALID_ARG;
+    }
+
+    *out_ciphertext = NULL;
+    *out_ciphertext_len = 0u;
+    *out_secret = NULL;
+    *out_secret_len = 0u;
+
+    /* Query both output buffer sizes */
+    rc = api->encapsulate(ctx, &ciphertext, &secret);
+    if (rc != DVCO_CP_OK)
+    {
+        return rc;
+    }
+
+    if (ciphertext.len == 0u || secret.len == 0u)
+    {
+        return DVCO_CP_ERR_GENERIC;
+    }
+
+    /* Allocate both output buffers */
+    ciphertext.data = (uint8_t *)malloc(ciphertext.len);
+    if (ciphertext.data == NULL)
+    {
+        return DVCO_CP_ERR_ALLOC;
+    }
+    ciphertext.cap = ciphertext.len;
+
+    secret.data = (uint8_t *)malloc(secret.len);
+    if (secret.data == NULL)
+    {
+        free(ciphertext.data);
+        return DVCO_CP_ERR_ALLOC;
+    }
+    secret.cap = secret.len;
+
+    /* Perform encapsulation */
+    rc = api->encapsulate(ctx, &ciphertext, &secret);
+    if (rc != DVCO_CP_OK)
+    {
+        free(ciphertext.data);
+        secure_zero_free(secret.data, secret.cap);
+        return rc;
+    }
+
+    if (ciphertext.len == 0u ||
+        ciphertext.len > ciphertext.cap ||
+        secret.len == 0u ||
+        secret.len > secret.cap)
+    {
+        free(ciphertext.data);
+        secure_zero_free(secret.data, secret.cap);
+        return DVCO_CP_ERR_GENERIC;
+    }
+
+    *out_ciphertext = ciphertext.data;
+    *out_ciphertext_len = ciphertext.len;
+    *out_secret = secret.data;
+    *out_secret_len = secret.len;
+
+    return DVCO_CP_OK;
+}
+
+static int alloc_decapsulate_2call
+(
+    const dvco_cipher_provider_api_t *api,  // Provider vtable
+    dvco_cipher_ctx_t *ctx,                 // Private decapsulation context
+    const uint8_t *ciphertext,              // Input KEM ciphertext
+    size_t ciphertext_len,                  // KEM ciphertext length
+    uint8_t **out_secret,                   // Allocated shared secret buffer
+    size_t *out_secret_len                  // Shared secret length
+)
+{
+    dvco_buf_t secret = {0};
+    int rc;
+
+    if (api == NULL ||
+        api->decapsulate == NULL ||
+        ctx == NULL ||
+        ciphertext == NULL ||
+        ciphertext_len == 0u ||
+        out_secret == NULL ||
+        out_secret_len == NULL)
+    {
+        return DVCO_CP_ERR_INVALID_ARG;
+    }
+
+    *out_secret = NULL;
+    *out_secret_len = 0u;
+
+    /* Query the shared secret buffer size */
+    rc = api->decapsulate(
+        ctx, ciphertext, ciphertext_len, &secret);
+
+    if (rc != DVCO_CP_OK)
+    {
+        return rc;
+    }
+
+    if (secret.len == 0u)
+    {
+        return DVCO_CP_ERR_GENERIC;
+    }
+
+    /* Allocate the output buffer */
+    secret.data = (uint8_t *)malloc(secret.len);
+    if (secret.data == NULL)
+    {
+        return DVCO_CP_ERR_ALLOC;
+    }
+    secret.cap = secret.len;
+
+    /* Perform decapsulation */
+    rc = api->decapsulate(
+        ctx, ciphertext, ciphertext_len, &secret);
+
+    if (rc != DVCO_CP_OK)
+    {
+        secure_zero_free(secret.data, secret.cap);
+        return rc;
+    }
+
+    if (secret.len == 0u || secret.len > secret.cap)
+    {
+        secure_zero_free(secret.data, secret.cap);
+        return DVCO_CP_ERR_GENERIC;
+    }
+
+    *out_secret = secret.data;
+    *out_secret_len = secret.len;
+
+    return DVCO_CP_OK;
+}
+
+
+static int run_kem_provider_test
+(
+    const dvco_cipher_provider_api_t *api,
+    const kv_list_t *kv
+)
+{
+    dvco_cipher_ctx_t *ctx_keypair = NULL;
+    dvco_cipher_ctx_t *ctx_pub = NULL;
+    dvco_cipher_ctx_t *ctx_priv = NULL;
+
+    uint8_t *public_blob = NULL;
+    size_t public_blob_len = 0u;
+
+    uint8_t *private_blob = NULL;
+    size_t private_blob_len = 0u;
+
+    uint8_t *ciphertext = NULL;
+    size_t ciphertext_len = 0u;
+
+    uint8_t *secret_enc = NULL;
+    size_t secret_enc_len = 0u;
+
+    uint8_t *secret_dec = NULL;
+    size_t secret_dec_len = 0u;
+
+    int rc;
+    int result = 1;
+
+    /* Create and initialize the key-pair context */
+
+    rc = api->create
+    (
+        kv->items       // Provider configuration parameters
+    ,   kv->count       // Number of configuration parameters
+    ,   &ctx_keypair    // Output key-pair context handle
+    );
+
+
+    print_rc("create(ctx_keypair)", rc);
+    if (rc != DVCO_CP_OK || ctx_keypair == NULL)
+    {
+        print_provider_last_error(api, ctx_keypair);
+        goto done;
+    }
+
+    rc = api->reset(ctx_keypair);   // Reset the key-pair context
+    print_rc("reset(ctx_keypair)", rc);
+    if (rc != DVCO_CP_OK)
+    {
+        print_provider_last_error(api, ctx_keypair);
+        goto done;
+    }
+
+    rc = api->rotate(ctx_keypair);  // Generate and activate a fresh KEM key pair
+    print_rc("rotate(ctx_keypair)", rc);
+    if (rc != DVCO_CP_OK)
+    {
+        print_provider_last_error(api, ctx_keypair);
+        goto done;
+    }
+
+    /* Serialize public and private state */
+    rc = alloc_via_provider_2call
+    (
+        api->serialize_shareable // Serialize public encapsulation material
+    ,   ctx_keypair              // Source key-pair context
+    ,   &public_blob             // Output allocated public material buffer
+    ,   &public_blob_len         // Output public material length
+    );
+
+    print_rc("serialize_shareable(ctx_keypair)", rc);
+    if (rc != DVCO_CP_OK)
+    {
+        print_provider_last_error(api, ctx_keypair);
+        goto done;
+    }
+
+    printf("public blob size: %zu bytes\n", public_blob_len);
+
+    rc = alloc_via_provider_2call
+    (
+        api->serialize_private // Serialize private decapsulation material
+    ,   ctx_keypair            // Source key-pair context
+    ,   &private_blob          // Output allocated private material buffer
+    ,   &private_blob_len      // Output private material length
+    );
+
+    print_rc("serialize_private(ctx_keypair)", rc);
+    if (rc != DVCO_CP_OK)
+    {
+        print_provider_last_error(api, ctx_keypair);
+        goto done;
+    }
+
+    printf("private blob size: %zu bytes\n", private_blob_len);
+
+    /* Create and initialize the public context */
+    rc = api->create(kv->items, kv->count, &ctx_pub);
+    print_rc("create(ctx_pub)", rc);
+    if (rc != DVCO_CP_OK || ctx_pub == NULL)
+    {
+        print_provider_last_error(api, ctx_pub);
+        goto done;
+    }
+
+    rc = api->deserialize_shareable
+    (
+        ctx_pub         // Destination public encapsulation context
+    ,   public_blob     // Serialized public encapsulation material
+    ,   public_blob_len // Length of serialized public material
+    );
+
+    print_rc("deserialize_shareable(ctx_pub)", rc);
+    if (rc != DVCO_CP_OK)
+    {
+        print_provider_last_error(api, ctx_pub);
+        goto done;
+    }
+
+    rc = api->compare_shareable
+    (
+        ctx_pub         // Context containing the imported public material
+    ,   public_blob     // Serialized public material to compare against
+    ,   public_blob_len // Length of serialized public material
+    );
+
+
+    print_cmp_rc("compare_shareable(ctx_pub)", rc);
+    if (rc != DVCO_CP_OK)
+    {
+        print_provider_last_error(api, ctx_pub);
+        goto done;
+    }
+
+    rc = api->compare_shareable
+    (
+        ctx_keypair     // Context containing the original public material
+    ,   public_blob     // Serialized public material to compare against
+    ,   public_blob_len // Length of serialized public material
+    );
+
+    print_cmp_rc("compare_shareable(ctx_keypair)", rc);
+    if (rc != DVCO_CP_OK)
+    {
+        print_provider_last_error(api, ctx_keypair);
+        goto done;
+    }
+
+    // Create a separate private context to verify private-state restoration.
+    // Although ctx_keypair could perform decapsulation directly,
+    // this test also validates private serialization and deserialization.    
+    rc = api->create(kv->items, kv->count, &ctx_priv);
+    print_rc("create(ctx_priv)", rc);
+    if (rc != DVCO_CP_OK || ctx_priv == NULL)
+    {
+        print_provider_last_error(api, ctx_priv);
+        goto done;
+    }
+
+    rc = api->deserialize_private(
+        ctx_priv, private_blob, private_blob_len);
+
+    print_rc("deserialize_private(ctx_priv)", rc);
+    if (rc != DVCO_CP_OK)
+    {
+        print_provider_last_error(api, ctx_priv);
+        goto done;
+    }
+
+    rc = api->compare_private(
+        ctx_priv, private_blob, private_blob_len);
+
+    print_cmp_rc("compare_private(ctx_priv)", rc);
+    if (rc != DVCO_CP_OK)
+    {
+        print_provider_last_error(api, ctx_priv);
+        goto done;
+    }
+
+    rc = api->compare_private(
+        ctx_keypair, private_blob, private_blob_len);
+
+    print_cmp_rc("compare_private(ctx_keypair)", rc);
+    if (rc != DVCO_CP_OK)
+    {
+        print_provider_last_error(api, ctx_keypair);
+        goto done;
+    }
+
+    /* Encapsulate using the public context */
+
+    rc = alloc_encapsulate_2call
+    (
+        api             // Provider vtable
+    ,   ctx_pub         // Context containing the public encapsulation key
+    ,   &ciphertext     // Output allocated KEM ciphertext buffer
+    ,   &ciphertext_len // Output KEM ciphertext length
+    ,   &secret_enc     // Output allocated shared secret buffer
+    ,   &secret_enc_len // Output shared secret length
+    );
+
+    print_rc("encapsulate(ctx_pub)", rc);
+    if (rc != DVCO_CP_OK)
+    {
+        print_provider_last_error(api, ctx_pub);
+        goto done;
+    }
+
+    printf("KEM ciphertext size: %zu bytes\n", ciphertext_len);
+    printf("encapsulated secret size: %zu bytes\n", secret_enc_len);
+
+    /* Decapsulate using the private context */
+
+    rc = alloc_decapsulate_2call
+    (
+        api             // Provider vtable
+    ,   ctx_priv        // Context containing the private decapsulation key
+    ,   ciphertext      // KEM ciphertext generated by encapsulation
+    ,   ciphertext_len  // Input KEM ciphertext length
+    ,   &secret_dec     // Output allocated shared secret buffer
+    ,   &secret_dec_len // Output shared secret length
+    );
+
+    print_rc("decapsulate(ctx_priv)", rc);
+    if (rc != DVCO_CP_OK)
+    {
+        print_provider_last_error(api, ctx_priv);
+        goto done;
+    }
+
+    printf("decapsulated secret size: %zu bytes\n", secret_dec_len);
+
+    /* Verify shared-secret equality */
+
+    if (secret_enc_len != secret_dec_len ||
+        memcmp(secret_enc, secret_dec, secret_enc_len) != 0)
+    {
+        fprintf(stderr, "KEM shared secret mismatch\n");
+        goto done;
+    }
+
+    printf("Shared secret comparison: MATCH\n");
+
+    result = 0;
+
+done:
+    free(public_blob);
+    free(ciphertext);
+
+    secure_zero_free(private_blob, private_blob_len);
+    secure_zero_free(secret_enc, secret_enc_len);
+    secure_zero_free(secret_dec, secret_dec_len);
+
+    if (ctx_keypair != NULL)
+    {
+        api->destroy(ctx_keypair);
+    }
+
+    if (ctx_pub != NULL)
+    {
+        api->destroy(ctx_pub);
+    }
+
+    if (ctx_priv != NULL)
+    {
+        api->destroy(ctx_priv);
+    }
+
+    return result;
+}
+
+
 int main(int argc, char **argv) 
 {
     app_cfg_t cfg;
@@ -1208,21 +1692,9 @@ int main(int argc, char **argv)
         goto done;
     }
 
-    if (api->get_info == NULL ||
-        api->create == NULL ||
-        api->destroy == NULL ||
-        api->reset == NULL ||
-        api->rotate == NULL ||
-        api->serialize_shareable == NULL ||
-        api->deserialize_shareable == NULL ||
-        api->serialize_private == NULL ||
-        api->deserialize_private == NULL ||
-        api->compare_shareable == NULL ||
-        api->compare_private == NULL ||
-        api->encrypt == NULL ||
-        api->decrypt == NULL ||
-        api->last_error == NULL) {
-        fprintf(stderr, "Provider API is incomplete: all vtable functions are mandatory\n");
+    if (api->get_info == NULL)
+    {
+        fprintf(stderr, "Provider API is missing get_info\n");
         goto done;
     }
 
@@ -1234,6 +1706,13 @@ int main(int argc, char **argv)
 
     rc = validate_provider_metadata(&info);
     print_rc("validate_provider_metadata", rc);
+    if (rc != DVCO_CP_OK)
+    {
+        goto done;
+    }    
+
+    rc = validate_provider_api(api);
+    print_rc("validate_provider_api", rc);
     if (rc != DVCO_CP_OK)
     {
         goto done;
@@ -1267,16 +1746,40 @@ int main(int argc, char **argv)
         goto done;
     }
 
-    if (category == CRAG_PROVIDER_CATEGORY_SYMMETRIC) {
-        printf("test path        : symmetric\n");
-        exit_code = run_symmetric_provider_test(api, &info, &kv, plain_bytes, plain_len, plain_text, aad_bytes, aad_len);
-    } else if (category == CRAG_PROVIDER_CATEGORY_ASYMMETRIC) {
-        printf("test path        : asymmetric\n");
-        exit_code = run_asymmetric_provider_test(api, &info, &kv, plain_bytes, plain_len, plain_text, aad_bytes, aad_len);
-    } else {
-        fprintf(stderr, "Unsupported provider category: %u\n", (unsigned)category);
-        goto done;
+    if (api->encrypt != NULL)
+    {
+        // The provider supports encrypt/decrypt.
+        // Select the test according to the provider category.        
+        if (category == CRAG_PROVIDER_CATEGORY_SYMMETRIC)
+        {
+            printf("test path        : symmetric\n");
+            exit_code = run_symmetric_provider_test(
+                api, &info, &kv, plain_bytes, plain_len,
+                plain_text, aad_bytes, aad_len);
+        }
+        else
+        {
+            printf("test path        : asymmetric\n");
+            exit_code = run_asymmetric_provider_test(
+                api, &info, &kv, plain_bytes, plain_len,
+                plain_text, aad_bytes, aad_len);
+        }
+
+        if (exit_code != 0)
+        {
+            goto done;
+        }
     }
+
+    if (api->encapsulate != NULL)
+    {
+        // The provider supports encapsulate/decapsulate.
+        // Execute the KEM-specific test.        
+        printf("test path        : KEM\n");
+        exit_code = run_kem_provider_test(api, &kv);
+    }
+
+
 
     if (exit_code == 0) {
         printf("[PASS] Provider interface exercised successfully.\n");

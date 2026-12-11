@@ -1137,7 +1137,9 @@ static const dvco_cipher_provider_api_t g_blowfish_provider_api = {
     .compare_private       = bf_compare_private,
     .encrypt               = bf_encrypt,
     .decrypt               = bf_decrypt,
-    .last_error            = bf_last_error
+    .last_error            = bf_last_error,
+    .encapsulate           = NULL,
+    .decapsulate           = NULL
 };
 
 int dvco_cipher_provider_get_api(const dvco_cipher_provider_api_t **out_api) {

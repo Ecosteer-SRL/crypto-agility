@@ -837,7 +837,9 @@ static const dvco_cipher_provider_api_t g_aesxts_provider_api = {
     .compare_private       = aesxts_compare_private,
     .encrypt               = aesxts_encrypt,
     .decrypt               = aesxts_decrypt,
-    .last_error            = aesxts_last_error
+    .last_error            = aesxts_last_error,
+    .encapsulate           = NULL,
+    .decapsulate           = NULL
 };
 
 int dvco_cipher_provider_get_api(const dvco_cipher_provider_api_t **out_api) {

@@ -487,7 +487,9 @@ static const dvco_cipher_provider_api_t g_psoc_wheel_provider_api = {
     .compare_private = psoc_wheel_compare_private,
     .encrypt = psoc_wheel_encrypt,
     .decrypt = psoc_wheel_decrypt,
-    .last_error = psoc_wheel_last_error
+    .last_error = psoc_wheel_last_error,
+    .encapsulate           = NULL,
+    .decapsulate           = NULL
 };
 
 int dvco_cipher_provider_get_api(

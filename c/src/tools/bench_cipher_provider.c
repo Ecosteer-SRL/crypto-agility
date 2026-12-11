@@ -1,7 +1,10 @@
 // SPDX-FileCopyrightText: 2026 Daniel Grazioli (graz)
 // SPDX-FileCopyrightText: 2026 Ecosteer srl
 // SPDX-License-Identifier: MIT
-// ver: 2.0 2026-10-23
+// ver: 3.0 2026-12-11
+
+//  ver: 3.0
+//  added KEM benchmark support and ABI 3.0 API validation
 
 //  ver: 2.0
 //  capability_flag added
@@ -16,6 +19,8 @@
 // - Resolve dvco_cipher_provider_get_api()
 // - Exercise the provider through the current cipher_provider.h vtable ABI
 // - Measure provider-neutral encryption and decryption throughput
+// - Measure key generation, encapsulation and decapsulation for KEM providers
+// - Select benchmark paths from the supported vtable operation pairs
 // - Adapt benchmark lifecycle to provider category metadata
 //
 // Benchmark semantics
@@ -39,6 +44,17 @@
 //             destroy decrypt context
 // - reuse is the default mode and reflects the normal cipher-instance lifecycle.
 // - cycle measures full decrypt-context lifecycle overhead.
+//
+// - KEM benchmark:
+//     rotate a key-pair context N times
+//     export the last key pair and initialize independent public/private contexts
+//     allocate output buffers and verify shared-secret equality
+//     encapsulate N times using the public context and preallocated buffers
+//     decapsulate the last ciphertext N times using the private context
+//     verify shared-secret equality again
+// - KEM timings exclude context setup, serialization, buffer allocation
+//   and shared-secret comparison performed by this utility.
+// - KEM timings include the provider's own overhead within each API call.
 //
 // Notes
 // -----
@@ -104,6 +120,15 @@ typedef struct bench_result_s {
     double dec_mib_sec;
 } bench_result_t;
 
+typedef struct kem_bench_result_s {
+    double keygen_ms;
+    double encap_ms;
+    double decap_ms;
+    double keygen_ops_sec;
+    double encap_ops_sec;
+    double decap_ops_sec;
+} kem_bench_result_t;
+
 static void usage(const char *prog)
 {
     fprintf(stderr,
@@ -120,13 +145,20 @@ static void usage(const char *prog)
         "Default decrypt mode:\n"
         "  reuse\n"
         "\n"
+        "KEM providers:\n"
+        "  --size, --aad and --decrypt-mode apply only to encryption/decryption\n"
+        "  --iters sets the iteration count for each KEM operation\n"
+        "\n"
         "Examples:\n"
         "  %s --cipher ../../build/release/lib/libaes_gcm_provider.so \\\n"
         "     --confstring \"\" \\\n"
         "     --aad \"product-123\" \\\n"
         "     --size 1024 \\\n"
         "     --iters 100000 \\\n"
-        "     --decrypt-mode reuse\n",
+        "     --decrypt-mode reuse\n"
+        "\n"
+        "  %s --cipher ../../build/release/lib/libmlkem_provider.so --confstring \"level=768\" --iters 100000\n",
+        prog,
         prog,
         prog
     );
@@ -232,6 +264,58 @@ static int validate_provider_category(const dvco_cipher_provider_info_t *info) {
     if (category != CRAG_PROVIDER_CATEGORY_SYMMETRIC &&
         category != CRAG_PROVIDER_CATEGORY_ASYMMETRIC) {
         fprintf(stderr, "Unsupported provider category: %u\n", (unsigned)category);
+        return DVCO_CP_ERR_NOT_SUPPORTED;
+    }
+
+    return DVCO_CP_OK;
+}
+
+static int validate_provider_api
+(
+    const dvco_cipher_provider_api_t *api
+)
+{
+    if (api == NULL)
+    {
+        return DVCO_CP_ERR_INVALID_ARG;
+    }
+
+    /* Validate mandatory functions */
+    if (api->get_info == NULL ||
+        api->create == NULL ||
+        api->destroy == NULL ||
+        api->reset == NULL ||
+        api->rotate == NULL ||
+        api->serialize_shareable == NULL ||
+        api->deserialize_shareable == NULL ||
+        api->compare_shareable == NULL ||
+        api->serialize_private == NULL ||
+        api->deserialize_private == NULL ||
+        api->compare_private == NULL ||
+        api->last_error == NULL)
+    {
+        fprintf(stderr, "Provider API is incomplete\n");
+        return DVCO_CP_ERR_NOT_SUPPORTED;
+    }
+
+    /* Validate encryption operation pair */
+    if ((api->encrypt == NULL) != (api->decrypt == NULL))
+    {
+        fprintf(stderr, "Incomplete encrypt/decrypt pair\n");
+        return DVCO_CP_ERR_NOT_SUPPORTED;
+    }
+
+    /* Validate KEM operation pair */
+    if ((api->encapsulate == NULL) != (api->decapsulate == NULL))
+    {
+        fprintf(stderr, "Incomplete encapsulate/decapsulate pair\n");
+        return DVCO_CP_ERR_NOT_SUPPORTED;
+    }
+
+    /* At least one operation pair must be supported */
+    if (api->encrypt == NULL && api->encapsulate == NULL)
+    {
+        fprintf(stderr, "No supported cryptographic operations\n");
         return DVCO_CP_ERR_NOT_SUPPORTED;
     }
 
@@ -795,6 +879,153 @@ static int alloc_decrypt_2call
     return DVCO_CP_OK;
 }
 
+static int alloc_encapsulate_2call
+(
+    const dvco_cipher_provider_api_t *api,  // Provider vtable
+    dvco_cipher_ctx_t *ctx,                 // Public encapsulation context
+    dvco_buf_t *out_ciphertext,             // Allocated KEM ciphertext buffer
+    dvco_buf_t *out_secret                  // Allocated shared secret buffer
+)
+{
+    dvco_buf_t ciphertext = {0};
+    dvco_buf_t secret = {0};
+    int rc;
+
+    if (api == NULL ||
+        api->encapsulate == NULL ||
+        ctx == NULL ||
+        out_ciphertext == NULL ||
+        out_secret == NULL)
+    {
+        return DVCO_CP_ERR_INVALID_ARG;
+    }
+
+    memset(out_ciphertext, 0, sizeof(*out_ciphertext));
+    memset(out_secret, 0, sizeof(*out_secret));
+
+    /* Query both output buffer sizes */
+    rc = api->encapsulate(ctx, &ciphertext, &secret);
+    if (rc != DVCO_CP_OK)
+    {
+        return rc;
+    }
+
+    if (ciphertext.len == 0u || secret.len == 0u)
+    {
+        return DVCO_CP_ERR_GENERIC;
+    }
+
+    /* Allocate both output buffers */
+    ciphertext.data = (uint8_t *)malloc(ciphertext.len);
+    if (ciphertext.data == NULL)
+    {
+        return DVCO_CP_ERR_ALLOC;
+    }
+    ciphertext.cap = ciphertext.len;
+
+    secret.data = (uint8_t *)malloc(secret.len);
+    if (secret.data == NULL)
+    {
+        free(ciphertext.data);
+        return DVCO_CP_ERR_ALLOC;
+    }
+    secret.cap = secret.len;
+
+    /* Perform encapsulation */
+    rc = api->encapsulate(ctx, &ciphertext, &secret);
+    if (rc != DVCO_CP_OK)
+    {
+        free(ciphertext.data);
+        secure_zero_free(secret.data, secret.cap);
+        return rc;
+    }
+
+    if (ciphertext.len == 0u ||
+        ciphertext.len > ciphertext.cap ||
+        secret.len == 0u ||
+        secret.len > secret.cap)
+    {
+        free(ciphertext.data);
+        secure_zero_free(secret.data, secret.cap);
+        return DVCO_CP_ERR_GENERIC;
+    }
+
+    // Preserve capacity separately from the actual output length.
+    *out_ciphertext = ciphertext;
+    *out_secret = secret;
+
+    return DVCO_CP_OK;
+}
+
+static int alloc_decapsulate_2call
+(
+    const dvco_cipher_provider_api_t *api,  // Provider vtable
+    dvco_cipher_ctx_t *ctx,                 // Private decapsulation context
+    const uint8_t *ciphertext,              // Input KEM ciphertext
+    size_t ciphertext_len,                  // KEM ciphertext length
+    dvco_buf_t *out_secret                  // Allocated shared secret buffer
+)
+{
+    dvco_buf_t secret = {0};
+    int rc;
+
+    if (api == NULL ||
+        api->decapsulate == NULL ||
+        ctx == NULL ||
+        ciphertext == NULL ||
+        ciphertext_len == 0u ||
+        out_secret == NULL)
+    {
+        return DVCO_CP_ERR_INVALID_ARG;
+    }
+
+    memset(out_secret, 0, sizeof(*out_secret));
+
+    /* Query the shared secret buffer size */
+    rc = api->decapsulate(
+        ctx, ciphertext, ciphertext_len, &secret);
+
+    if (rc != DVCO_CP_OK)
+    {
+        return rc;
+    }
+
+    if (secret.len == 0u)
+    {
+        return DVCO_CP_ERR_GENERIC;
+    }
+
+    /* Allocate the output buffer */
+    secret.data = (uint8_t *)malloc(secret.len);
+    if (secret.data == NULL)
+    {
+        return DVCO_CP_ERR_ALLOC;
+    }
+    secret.cap = secret.len;
+
+    /* Perform decapsulation */
+    rc = api->decapsulate(
+        ctx, ciphertext, ciphertext_len, &secret);
+
+    if (rc != DVCO_CP_OK)
+    {
+        secure_zero_free(secret.data, secret.cap);
+        return rc;
+    }
+
+    if (secret.len == 0u || secret.len > secret.cap)
+    {
+        secure_zero_free(secret.data, secret.cap);
+        return DVCO_CP_ERR_GENERIC;
+    }
+
+    // Preserve capacity separately from the actual output length.
+    *out_secret = secret;
+
+    return DVCO_CP_OK;
+}
+
+
 static int run_encrypt_bench
 (
     const dvco_cipher_provider_api_t *api,
@@ -1355,15 +1586,14 @@ static void print_results
     }
 }
 
-int main(int argc, char **argv) {
-    app_cfg_t cfg;
-    kv_list_t kv = {0};
-
-    void *dl_handle = NULL;
-    dvco_cipher_provider_get_api_fn get_api_fn = NULL;
-    const dvco_cipher_provider_api_t *api = NULL;
-    dvco_cipher_provider_info_t info;
-
+static int run_encryption_provider_bench
+(
+    const dvco_cipher_provider_api_t *api,
+    const dvco_cipher_provider_info_t *info,
+    const app_cfg_t *cfg,
+    const kv_list_t *kv
+)
+{
     dvco_cipher_ctx_t *ctx_enc = NULL;
     dvco_cipher_ctx_t *ctx_pub = NULL;
     dvco_cipher_ctx_t *ctx_dec_check = NULL;
@@ -1392,84 +1622,24 @@ int main(int argc, char **argv) {
     size_t aad_len = 0u;
 
     bench_result_t res;
-    uint16_t main_category;
+    uint16_t main_category = get_main_category(info);
     int rc;
     int exit_code = 1;
 
-    memset(&info, 0, sizeof(info));
     memset(&res, 0, sizeof(res));
 
-    rc = parse_args(argc, argv, &cfg);
-    if (rc != 0) {
-        return (rc > 0) ? 0 : 1;
-    }
-
-    rc = parse_confstring(cfg.confstring, &kv);
-    if (rc != DVCO_CP_OK) {
-        fprintf(stderr, "Invalid confstring: %s\n", cfg.confstring ? cfg.confstring : "(null)");
-        goto done;
-    }
-
-    if (cfg.aad != NULL) 
+    if (cfg->aad != NULL) 
     {
-        aad_bytes = (const uint8_t *)cfg.aad;
-        aad_len = strlen(cfg.aad);
+        aad_bytes = (const uint8_t *)cfg->aad;
+        aad_len = strlen(cfg->aad);
     }
 
-    plain = (uint8_t *)malloc(cfg.plain_len > 0u ? cfg.plain_len : 1u);
+    plain = (uint8_t *)malloc(cfg->plain_len > 0u ? cfg->plain_len : 1u);
     if (plain == NULL) {
         fprintf(stderr, "malloc plaintext failed\n");
         goto done;
     }
-    fill_plaintext(plain, cfg.plain_len);
-
-    dl_handle = dlopen(cfg.lib_path, RTLD_NOW);
-    if (dl_handle == NULL) {
-        fprintf(stderr, "dlopen failed: %s\n", dlerror());
-        goto done;
-    }
-
-    get_api_fn = (dvco_cipher_provider_get_api_fn)dlsym(dl_handle, DVCO_CIPHER_PROVIDER_GET_API_SYMBOL);
-    if (get_api_fn == NULL) {
-        fprintf(stderr, "dlsym failed for symbol %s: %s\n", DVCO_CIPHER_PROVIDER_GET_API_SYMBOL, dlerror());
-        goto done;
-    }
-
-    rc = get_api_fn(&api);
-    if (rc != DVCO_CP_OK || api == NULL) {
-        fprintf(stderr, "dvco_cipher_provider_get_api failed: rc=%d\n", rc);
-        goto done;
-    }
-
-    if (api->get_info == NULL ||
-        api->create == NULL ||
-        api->destroy == NULL ||
-        api->rotate == NULL ||
-        api->serialize_shareable == NULL ||
-        api->deserialize_shareable == NULL ||
-        api->encrypt == NULL ||
-        api->decrypt == NULL) {
-        fprintf(stderr, "Provider API is incomplete\n");
-        goto done;
-    }
-
-    rc = api->get_info(&info);
-    if (rc != DVCO_CP_OK) {
-        print_provider_op_error("get_info", rc, api, NULL);
-        goto done;
-    }
-
-    rc = validate_provider_metadata(&info);
-    if (rc != DVCO_CP_OK)
-    {
-        goto done;
-    }    
-
-    rc = validate_provider_category(&info);
-    if (rc != DVCO_CP_OK) {
-        goto done;
-    }
-    main_category = get_main_category(&info);
+    fill_plaintext(plain, cfg->plain_len);
 
     if (main_category == CRAG_PROVIDER_CATEGORY_ASYMMETRIC &&
         (api->serialize_private == NULL || api->deserialize_private == NULL)) {
@@ -1477,13 +1647,13 @@ int main(int argc, char **argv) {
         goto done;
     }
 
-    rc = api->create(kv.items, kv.count, &ctx_enc);
+    rc = api->create(kv->items, kv->count, &ctx_enc);
     if (rc != DVCO_CP_OK || ctx_enc == NULL) {
         print_provider_op_error("create(ctx_enc)", rc, api, ctx_enc);
         goto done;
     }
 
-    rc = api->create(kv.items, kv.count, &ctx_dec_check);
+    rc = api->create(kv->items, kv->count, &ctx_dec_check);
     if (rc != DVCO_CP_OK || ctx_dec_check == NULL) {
         print_provider_op_error("create(ctx_dec_check)", rc, api, ctx_dec_check);
         goto done;
@@ -1524,7 +1694,7 @@ int main(int argc, char **argv) {
             goto done;
         }
 
-        rc = api->create(kv.items, kv.count, &ctx_pub);
+        rc = api->create(kv->items, kv->count, &ctx_pub);
         if (rc != DVCO_CP_OK || ctx_pub == NULL) {
             print_provider_op_error("create(ctx_pub)", rc, api, ctx_pub);
             goto done;
@@ -1545,7 +1715,7 @@ int main(int argc, char **argv) {
         ctx_bench_enc = ctx_pub;
     }
 
-    rc = alloc_pad_if_needed(&info, plain, cfg.plain_len, &encrypt_input, &encrypt_input_len);
+    rc = alloc_pad_if_needed(info, plain, cfg->plain_len, &encrypt_input, &encrypt_input_len);
     if (rc != DVCO_CP_OK) {
         fprintf(stderr, "prepare encrypt input failed: rc=%d\n", rc);
         goto done;
@@ -1563,13 +1733,13 @@ int main(int argc, char **argv) {
         goto done;
     }
 
-    rc = alloc_unpad_if_needed(&info, decrypted_raw, decrypted_raw_len, &decrypted_cmp, &decrypted_cmp_len);
+    rc = alloc_unpad_if_needed(info, decrypted_raw, decrypted_raw_len, &decrypted_cmp, &decrypted_cmp_len);
     if (rc != DVCO_CP_OK) {
         fprintf(stderr, "normalize decrypted failed: rc=%d\n", rc);
         goto done;
     }
 
-    if (decrypted_cmp_len != cfg.plain_len || memcmp(decrypted_cmp, plain, cfg.plain_len) != 0) {
+    if (decrypted_cmp_len != cfg->plain_len || memcmp(decrypted_cmp, plain, cfg->plain_len) != 0) {
         fprintf(stderr, "Roundtrip mismatch: decrypted payload differs from input\n");
         goto done;
     }
@@ -1602,7 +1772,7 @@ int main(int argc, char **argv) {
         aad_len,
         ciphertext_work,
         ciphertext_work_cap,
-        cfg.iters,
+        cfg->iters,
         &res
     );
 
@@ -1612,11 +1782,11 @@ int main(int argc, char **argv) {
     }
 
     if (main_category == CRAG_PROVIDER_CATEGORY_SYMMETRIC) {
-        if (cfg.decrypt_mode == DECRYPT_MODE_CYCLE) {
+        if (cfg->decrypt_mode == DECRYPT_MODE_CYCLE) {
             rc = run_decrypt_cycle_bench(
                 api,
-                kv.items,
-                kv.count,
+                kv->items,
+                kv->count,
                 shareable,
                 shareable_len,
                 ciphertext_ref,
@@ -1626,14 +1796,14 @@ int main(int argc, char **argv) {
                 bench_decrypt_buf,
                 bench_decrypt_cap,
                 encrypt_input_len,
-                cfg.iters,
+                cfg->iters,
                 &res
             );
         } else {
             rc = run_decrypt_reuse_bench(
                 api,
-                kv.items,
-                kv.count,
+                kv->items,
+                kv->count,
                 shareable,
                 shareable_len,
                 ciphertext_ref,
@@ -1643,16 +1813,16 @@ int main(int argc, char **argv) {
                 bench_decrypt_buf,
                 bench_decrypt_cap,
                 encrypt_input_len,
-                cfg.iters,
+                cfg->iters,
                 &res
             );
         }
     } else {
-        if (cfg.decrypt_mode == DECRYPT_MODE_CYCLE) {
+        if (cfg->decrypt_mode == DECRYPT_MODE_CYCLE) {
             rc = run_decrypt_private_cycle_bench(
                 api,
-                kv.items,
-                kv.count,
+                kv->items,
+                kv->count,
                 private_blob,
                 private_blob_len,
                 ciphertext_ref,
@@ -1662,14 +1832,14 @@ int main(int argc, char **argv) {
                 bench_decrypt_buf,
                 bench_decrypt_cap,
                 encrypt_input_len,
-                cfg.iters,
+                cfg->iters,
                 &res
             );
         } else {
             rc = run_decrypt_private_reuse_bench(
                 api,
-                kv.items,
-                kv.count,
+                kv->items,
+                kv->count,
                 private_blob,
                 private_blob_len,
                 ciphertext_ref,
@@ -1679,7 +1849,7 @@ int main(int argc, char **argv) {
                 bench_decrypt_buf,
                 bench_decrypt_cap,
                 encrypt_input_len,
-                cfg.iters,
+                cfg->iters,
                 &res
             );
         }
@@ -1690,12 +1860,12 @@ int main(int argc, char **argv) {
     }
 
     res.total_ms = res.enc_ms + res.dec_ms;
-    print_results(&cfg, &info, encrypt_input_len, ciphertext_ref_len, &res);
+    print_results(cfg, info, encrypt_input_len, ciphertext_ref_len, &res);
 
     exit_code = 0;
 
 done:
-    secure_zero_free(plain, cfg.plain_len);
+    secure_zero_free(plain, cfg->plain_len);
     secure_zero_free(encrypt_input, encrypt_input_len);
     secure_zero_free(decrypted_cmp, decrypted_cmp_len);
     secure_zero_free(bench_decrypt_buf, bench_decrypt_cap);
@@ -1715,6 +1885,452 @@ done:
     if (api != NULL && ctx_dec_check != NULL && api->destroy != NULL) {
         api->destroy(ctx_dec_check);
     }
+    return exit_code;
+}
+
+static int run_keygen_bench
+(
+    const dvco_cipher_provider_api_t *api,
+    dvco_cipher_ctx_t *ctx,
+    size_t iters,
+    kem_bench_result_t *res
+)
+{
+    struct timespec t0;
+    struct timespec t1;
+    size_t i;
+    int rc;
+    double seconds;
+
+    if (clock_gettime(CLOCK_MONOTONIC, &t0) != 0) {
+        perror("clock_gettime keygen start");
+        return DVCO_CP_ERR_GENERIC;
+    }
+
+    for (i = 0u; i < iters; i++) {
+        rc = api->rotate(ctx);
+        if (rc != DVCO_CP_OK) {
+            return rc;
+        }
+    }
+
+    if (clock_gettime(CLOCK_MONOTONIC, &t1) != 0) {
+        perror("clock_gettime keygen stop");
+        return DVCO_CP_ERR_GENERIC;
+    }
+
+    res->keygen_ms = elapsed_ms(&t0, &t1);
+    seconds = res->keygen_ms / 1000.0;
+
+    if (seconds > 0.0) {
+        res->keygen_ops_sec = (double)iters / seconds;
+    }
+
+    return DVCO_CP_OK;
+}
+
+static int run_encapsulate_bench
+(
+    const dvco_cipher_provider_api_t *api,
+    dvco_cipher_ctx_t *ctx,
+    dvco_buf_t *ciphertext,
+    dvco_buf_t *secret,
+    size_t iters,
+    kem_bench_result_t *res
+)
+{
+    struct timespec t0;
+    struct timespec t1;
+    size_t i;
+    int rc;
+    double seconds;
+
+    if (clock_gettime(CLOCK_MONOTONIC, &t0) != 0) {
+        perror("clock_gettime encapsulate start");
+        return DVCO_CP_ERR_GENERIC;
+    }
+
+    for (i = 0u; i < iters; i++) {
+        ciphertext->len = ciphertext->cap;
+        secret->len = secret->cap;
+
+        rc = api->encapsulate(ctx, ciphertext, secret);
+        if (rc != DVCO_CP_OK) {
+            return rc;
+        }
+    }
+
+    if (clock_gettime(CLOCK_MONOTONIC, &t1) != 0) {
+        perror("clock_gettime encapsulate stop");
+        return DVCO_CP_ERR_GENERIC;
+    }
+
+    if (ciphertext->len == 0u ||
+        ciphertext->len > ciphertext->cap ||
+        secret->len == 0u ||
+        secret->len > secret->cap) {
+        return DVCO_CP_ERR_GENERIC;
+    }
+
+    res->encap_ms = elapsed_ms(&t0, &t1);
+    seconds = res->encap_ms / 1000.0;
+
+    if (seconds > 0.0) {
+        res->encap_ops_sec = (double)iters / seconds;
+    }
+
+    return DVCO_CP_OK;
+}
+
+static int run_decapsulate_bench
+(
+    const dvco_cipher_provider_api_t *api,
+    dvco_cipher_ctx_t *ctx,
+    const uint8_t *ciphertext,
+    size_t ciphertext_len,
+    dvco_buf_t *secret,
+    size_t iters,
+    kem_bench_result_t *res
+)
+{
+    struct timespec t0;
+    struct timespec t1;
+    size_t i;
+    int rc;
+    double seconds;
+
+    if (clock_gettime(CLOCK_MONOTONIC, &t0) != 0) {
+        perror("clock_gettime decapsulate start");
+        return DVCO_CP_ERR_GENERIC;
+    }
+
+    for (i = 0u; i < iters; i++) {
+        secret->len = secret->cap;
+
+        rc = api->decapsulate(ctx, ciphertext, ciphertext_len, secret);
+        if (rc != DVCO_CP_OK) {
+            return rc;
+        }
+    }
+
+    if (clock_gettime(CLOCK_MONOTONIC, &t1) != 0) {
+        perror("clock_gettime decapsulate stop");
+        return DVCO_CP_ERR_GENERIC;
+    }
+
+    if (secret->len == 0u || secret->len > secret->cap) {
+        return DVCO_CP_ERR_GENERIC;
+    }
+
+    res->decap_ms = elapsed_ms(&t0, &t1);
+    seconds = res->decap_ms / 1000.0;
+
+    if (seconds > 0.0) {
+        res->decap_ops_sec = (double)iters / seconds;
+    }
+
+    return DVCO_CP_OK;
+}
+
+static void print_kem_results
+(
+    const app_cfg_t *cfg,
+    const dvco_cipher_provider_info_t *info,
+    size_t shareable_len,
+    size_t private_blob_len,
+    size_t ciphertext_len,
+    size_t secret_len,
+    const kem_bench_result_t *res
+)
+{
+    printf("provider              : %s\n", info->provider_name ? info->provider_name : "(null)");
+    printf("version               : %s\n", info->provider_version ? info->provider_version : "(null)");
+    printf("cid                   : %u\n", (unsigned)info->cid);
+    printf("abi                   : %u.%u\n", info->abi_major, info->abi_minor);
+    printf("category              : %s (%u)\n",
+           category_name(get_main_category(info)),
+           (unsigned)get_main_category(info));
+    printf("category variant      : %u\n", (unsigned)get_category_variant(info));
+    printf("category raw          : 0x%04x\n", (unsigned)info->category_flags);
+    printf("capability flags      : 0x%016" PRIx64 "\n", info->capability_flags);
+    printf("benchmark             : KEM\n");
+    printf("pad_apply             : N/A\n");
+    printf("pad_block_size        : N/A\n");
+    printf("external integrity    : N/A\n");
+    printf("\n");
+
+    printf("shareable size        : %zu bytes\n", shareable_len);
+    printf("private size          : %zu bytes\n", private_blob_len);
+    printf("ciphertext size       : %zu bytes\n", ciphertext_len);
+    printf("shared secret size    : %zu bytes\n", secret_len);
+    printf("iterations            : %zu\n", cfg->iters);
+    printf("shared secret check   : MATCH\n");
+    printf("\n");
+
+    printf("keygen time           : %.3f ms\n", res->keygen_ms);
+    printf("encapsulate time      : %.3f ms\n", res->encap_ms);
+    printf("decapsulate time      : %.3f ms\n", res->decap_ms);
+    printf("\n");
+
+    printf("keygen ops/s          : %.2f\n", res->keygen_ops_sec);
+    printf("encapsulate ops/s     : %.2f\n", res->encap_ops_sec);
+    printf("decapsulate ops/s     : %.2f\n", res->decap_ops_sec);
+    printf("\n");
+
+    printf("keygen avg            : %.3f us\n", res->keygen_ms * 1000.0 / (double)cfg->iters);
+    printf("encapsulate avg       : %.3f us\n", res->encap_ms * 1000.0 / (double)cfg->iters);
+    printf("decapsulate avg       : %.3f us\n", res->decap_ms * 1000.0 / (double)cfg->iters);
+}
+
+static int run_kem_provider_bench
+(
+    const dvco_cipher_provider_api_t *api,
+    const dvco_cipher_provider_info_t *info,
+    const app_cfg_t *cfg,
+    const kv_list_t *kv
+)
+{
+    dvco_cipher_ctx_t *ctx_keypair = NULL;
+    dvco_cipher_ctx_t *ctx_pub = NULL;
+    dvco_cipher_ctx_t *ctx_priv = NULL;
+
+    uint8_t *shareable = NULL;
+    size_t shareable_len = 0u;
+
+    uint8_t *private_blob = NULL;
+    size_t private_blob_len = 0u;
+
+    dvco_buf_t ciphertext = {0};
+    dvco_buf_t secret_enc = {0};
+    dvco_buf_t secret_dec = {0};
+
+    kem_bench_result_t res = {0};
+    int rc;
+    int exit_code = 1;
+
+    /* Prepare the key-pair context before measuring rotate(). */
+    rc = api->create(kv->items, kv->count, &ctx_keypair);
+    if (rc != DVCO_CP_OK || ctx_keypair == NULL) {
+        print_provider_op_error("create(ctx_keypair)", rc, api, ctx_keypair);
+        goto done;
+    }
+
+    rc = api->reset(ctx_keypair);
+    if (rc != DVCO_CP_OK) {
+        print_provider_op_error("reset(ctx_keypair)", rc, api, ctx_keypair);
+        goto done;
+    }
+
+    rc = run_keygen_bench(api, ctx_keypair, cfg->iters, &res);
+    if (rc != DVCO_CP_OK) {
+        print_provider_op_error("keygen benchmark", rc, api, ctx_keypair);
+        goto done;
+    }
+
+    /* Use the last generated key pair for both KEM operation benchmarks. */
+    rc = alloc_via_provider_2call(api->serialize_shareable, ctx_keypair, &shareable, &shareable_len);
+    if (rc != DVCO_CP_OK) {
+        print_provider_op_error("serialize_shareable(ctx_keypair)", rc, api, ctx_keypair);
+        goto done;
+    }
+
+    rc = alloc_via_provider_2call(api->serialize_private, ctx_keypair, &private_blob, &private_blob_len);
+    if (rc != DVCO_CP_OK) {
+        print_provider_op_error("serialize_private(ctx_keypair)", rc, api, ctx_keypair);
+        goto done;
+    }
+
+    rc = api->create(kv->items, kv->count, &ctx_pub);
+    if (rc != DVCO_CP_OK || ctx_pub == NULL) {
+        print_provider_op_error("create(ctx_pub)", rc, api, ctx_pub);
+        goto done;
+    }
+
+    rc = api->deserialize_shareable(ctx_pub, shareable, shareable_len);
+    if (rc != DVCO_CP_OK) {
+        print_provider_op_error("deserialize_shareable(ctx_pub)", rc, api, ctx_pub);
+        goto done;
+    }
+
+    /* Restore private material in an independent context. */
+    rc = api->create(kv->items, kv->count, &ctx_priv);
+    if (rc != DVCO_CP_OK || ctx_priv == NULL) {
+        print_provider_op_error("create(ctx_priv)", rc, api, ctx_priv);
+        goto done;
+    }
+
+    rc = api->deserialize_private(ctx_priv, private_blob, private_blob_len);
+    if (rc != DVCO_CP_OK) {
+        print_provider_op_error("deserialize_private(ctx_priv)", rc, api, ctx_priv);
+        goto done;
+    }
+
+    /* Allocate the output buffers and check the KEM roundtrip before timing. */
+    rc = alloc_encapsulate_2call
+    (
+        api,
+        ctx_pub,
+        &ciphertext,
+        &secret_enc
+    );
+
+    if (rc != DVCO_CP_OK) {
+        print_provider_op_error("encapsulate(correctness)", rc, api, ctx_pub);
+        goto done;
+    }
+
+    rc = alloc_decapsulate_2call
+    (
+        api,
+        ctx_priv,
+        ciphertext.data,
+        ciphertext.len,
+        &secret_dec
+    );
+
+    if (rc != DVCO_CP_OK) {
+        print_provider_op_error("decapsulate(correctness)", rc, api, ctx_priv);
+        goto done;
+    }
+
+    if (secret_enc.len != secret_dec.len ||
+        memcmp(secret_enc.data, secret_dec.data, secret_enc.len) != 0) {
+        fprintf(stderr, "KEM shared secret mismatch before benchmark\n");
+        goto done;
+    }
+
+    rc = run_encapsulate_bench(api, ctx_pub, &ciphertext, &secret_enc, cfg->iters, &res);
+    if (rc != DVCO_CP_OK) {
+        print_provider_op_error("encapsulate benchmark", rc, api, ctx_pub);
+        goto done;
+    }
+
+    /* Repeatedly decapsulate the last ciphertext produced by encapsulation. */
+    rc = run_decapsulate_bench(api, ctx_priv, ciphertext.data, ciphertext.len, &secret_dec, cfg->iters, &res);
+    if (rc != DVCO_CP_OK) {
+        print_provider_op_error("decapsulate benchmark", rc, api, ctx_priv);
+        goto done;
+    }
+
+    /* Decapsulation success alone does not guarantee shared-secret equality. */
+    if (secret_enc.len != secret_dec.len ||
+        memcmp(secret_enc.data, secret_dec.data, secret_enc.len) != 0) {
+        fprintf(stderr, "KEM shared secret mismatch after benchmark\n");
+        goto done;
+    }
+
+    print_kem_results(cfg, info, shareable_len, private_blob_len,
+                      ciphertext.len, secret_enc.len, &res);
+
+    exit_code = 0;
+
+done:
+    secure_zero_free(shareable, shareable_len);
+    secure_zero_free(private_blob, private_blob_len);
+    free(ciphertext.data);
+    secure_zero_free(secret_enc.data, secret_enc.cap);
+    secure_zero_free(secret_dec.data, secret_dec.cap);
+
+    if (ctx_keypair != NULL) {
+        api->destroy(ctx_keypair);
+    }
+    if (ctx_pub != NULL) {
+        api->destroy(ctx_pub);
+    }
+    if (ctx_priv != NULL) {
+        api->destroy(ctx_priv);
+    }
+
+    return exit_code;
+}
+
+int main(int argc, char **argv) {
+    app_cfg_t cfg;
+    kv_list_t kv = {0};
+
+    void *dl_handle = NULL;
+    dvco_cipher_provider_get_api_fn get_api_fn = NULL;
+    const dvco_cipher_provider_api_t *api = NULL;
+    dvco_cipher_provider_info_t info;
+
+    int rc;
+    int exit_code = 1;
+
+    memset(&info, 0, sizeof(info));
+
+    rc = parse_args(argc, argv, &cfg);
+    if (rc != 0) {
+        return (rc > 0) ? 0 : 1;
+    }
+
+    rc = parse_confstring(cfg.confstring, &kv);
+    if (rc != DVCO_CP_OK) {
+        fprintf(stderr, "Invalid confstring: %s\n", cfg.confstring ? cfg.confstring : "(null)");
+        goto done;
+    }
+
+    dl_handle = dlopen(cfg.lib_path, RTLD_NOW);
+    if (dl_handle == NULL) {
+        fprintf(stderr, "dlopen failed: %s\n", dlerror());
+        goto done;
+    }
+
+    get_api_fn = (dvco_cipher_provider_get_api_fn)dlsym(dl_handle, DVCO_CIPHER_PROVIDER_GET_API_SYMBOL);
+    if (get_api_fn == NULL) {
+        fprintf(stderr, "dlsym failed for symbol %s: %s\n", DVCO_CIPHER_PROVIDER_GET_API_SYMBOL, dlerror());
+        goto done;
+    }
+
+    rc = get_api_fn(&api);
+    if (rc != DVCO_CP_OK || api == NULL) {
+        fprintf(stderr, "dvco_cipher_provider_get_api failed: rc=%d\n", rc);
+        goto done;
+    }
+
+    if (api->get_info == NULL) {
+        fprintf(stderr, "Provider API is missing get_info\n");
+        goto done;
+    }
+
+    rc = api->get_info(&info);
+    if (rc != DVCO_CP_OK) {
+        fprintf(stderr, "get_info failed: rc=%d\n", rc);
+        goto done;
+    }
+
+    rc = validate_provider_metadata(&info);
+    if (rc != DVCO_CP_OK)
+    {
+        goto done;
+    }    
+
+    rc = validate_provider_api(api);
+    if (rc != DVCO_CP_OK) {
+        goto done;
+    }
+
+    rc = validate_provider_category(&info);
+    if (rc != DVCO_CP_OK) {
+        goto done;
+    }
+
+    /* The provider may support either or both operation pairs. */
+    if (api->encrypt != NULL) {
+        exit_code = run_encryption_provider_bench(api, &info, &cfg, &kv);
+        if (exit_code != 0) {
+            goto done;
+        }
+    }
+
+    if (api->encapsulate != NULL) {
+        if (api->encrypt != NULL) {
+            printf("\n");
+        }
+
+        exit_code = run_kem_provider_bench(api, &info, &cfg, &kv);
+    }
+
+done:
     if (dl_handle != NULL) {
         dlclose(dl_handle);
     }

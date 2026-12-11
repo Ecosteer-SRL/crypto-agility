@@ -14,5 +14,6 @@ AES-XTS                 symmetric       8u
 
 RSA-OAEP                asymmetric      4096u
 RSA-OAEP-AES-GCM        asymmetric      4097u
+ML-KEM                  asymmetric      4098u
 
 

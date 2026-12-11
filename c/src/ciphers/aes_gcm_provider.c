@@ -1025,7 +1025,9 @@ static const dvco_cipher_provider_api_t g_aesgcm_provider_api = {
     .compare_private       = aesgcm_compare_private,
     .encrypt               = aesgcm_encrypt,
     .decrypt               = aesgcm_decrypt,
-    .last_error            = aesgcm_last_error
+    .last_error            = aesgcm_last_error,
+    .encapsulate           = NULL,
+    .decapsulate           = NULL
 };
 
 int dvco_cipher_provider_get_api(const dvco_cipher_provider_api_t **out_api) {

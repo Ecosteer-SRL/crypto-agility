@@ -869,7 +869,9 @@ static const dvco_cipher_provider_api_t g_chacha20p1305_provider_api = {
     .compare_private       = chacha20p1305_compare_private,
     .encrypt               = chacha20p1305_encrypt,
     .decrypt               = chacha20p1305_decrypt,
-    .last_error            = chacha20p1305_last_error
+    .last_error            = chacha20p1305_last_error,
+    .encapsulate           = NULL,
+    .decapsulate           = NULL
 };
 
 int dvco_cipher_provider_get_api(const dvco_cipher_provider_api_t **out_api) {

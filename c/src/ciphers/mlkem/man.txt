@@ -1,0 +1,38 @@
+ML-KEM PROVIDER
+===============
+
+The CRAG ML-KEM provider uses mlkem-native v2.1.0 and supports the three FIPS 203 parameter sets: ML-KEM-512, ML-KEM-768 and ML-KEM-1024.
+
+externals/mlkem-native/
+----------------------
+
+Contains the original, unmodified upstream source code, license and version information.
+
+Repository: https://github.com/pq-code-package/mlkem-native
+
+mlkem/
+------
+
+Contains the integration modules used by mlkem_provider.c:
+
+mlkem_native_all.c
+    Compiles all three ML-KEM variants, sharing common code.
+
+mlkem_native_all.h
+    Exposes the APIs of all three variants.
+
+mlkem_native_config.h
+    Configures the multilevel build using the portable C backend.
+
+mlkem_randombytes.c
+    Provides secure random bytes using OpenSSL RAND_priv_bytes().
+
+COMPILATION
+-----------
+
+All modules are compiled and linked into libmlkem_provider.so through the CRAG Makefile.
+
+MLK_CONFIG_FILE must reference the integration configuration header using its absolute path.
+
+No separate compilation or library generation is required in externals/mlkem-native/.
+

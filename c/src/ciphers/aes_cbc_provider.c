@@ -806,7 +806,9 @@ static const dvco_cipher_provider_api_t g_aes_provider_api = {
     .compare_private       = aes_compare_private,    
     .encrypt               = aes_encrypt,
     .decrypt               = aes_decrypt,
-    .last_error            = aes_last_error
+    .last_error            = aes_last_error,
+    .encapsulate           = NULL,
+    .decapsulate           = NULL
 };
 
 /* --------------------------------------------------------------------------

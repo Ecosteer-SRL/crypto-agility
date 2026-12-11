@@ -1,25 +1,89 @@
 ====================================================
+Common provider handling (ABI 3.0)
+====================================================
+
+All three utilities:
+
+ 1) Parse the arguments and provider confstring.
+ 2) Load the provider shared library with dlopen().
+ 3) Resolve dvco_cipher_provider_get_api() with dlsym().
+ 4) Call get_info() and validate the ABI version and capability flags.
+ 5) Validate the mandatory vtable functions and operation pairs.
+ 6) Validate the provider category.
+ 7) Run the supported cryptographic operation paths.
+
+Supported operations are determined from the vtable function pointers:
+
+  encrypt() / decrypt()
+  encapsulate() / decapsulate()
+
+Each pair must be either fully populated or entirely NULL.
+At least one complete pair must be supported.
+
+If both pairs are supported, the encryption/decryption path is run first,
+followed by the KEM path if the first path succeeds.
+
+Category flags describe the shareable and private material of the provider.
+They do not determine which cryptographic operation pairs are supported.
+
+Plaintext, AAD, padding, and CRAG_CAP_EXTERNAL_INTEGRITY_CHECK apply only
+to payload encryption/decryption, not to KEM operations.
+
+For KEM operations, a successful decapsulate() call is not sufficient to
+prove shared-secret equality. The tools explicitly compare the shared
+secrets produced by encapsulation and decapsulation. This is important
+for providers such as ML-KEM, which implement implicit rejection.
+
+
+====================================================
 test_cipher_provider
 ====================================================
 
 Purpose:
-test_cipher_provider verifies that a runtime-loadable cipher provider complies
-with the crypto-agility framework ABI and lifecycle contract.
+test_cipher_provider tests the ABI and lifecycle contract of a runtime-loadable
+cipher provider.
 
 Logic:
-The tool:
- 1) Parses the arguments and provider confstring.
- 2) Loads the provider shared library with dlopen().
- 3) Resolves dvco_cipher_provider_get_api() with dlsym().
- 4) Checks the mandatory provider functions.
- 5) Reads and prints the provider metadata.
- 6) Exercises create, reset, rotate, serialization, deserialization,
-    comparison, encryption, decryption, and destruction.
- 7) Selects the symmetric or asymmetric test path from category_flags.
- 8) Verifies the final operation result.
+
+Encryption/decryption path:
+
+ 1) Selects the symmetric or asymmetric test according to category_flags.
+ 2) Creates and initializes the source context using reset() and rotate().
+ 3) Exercises shareable and private serialization, deserialization,
+    and comparison.
+    Symmetric providers use shareable material for decryption.
+    Asymmetric providers use shareable material for encryption and
+    private material for decryption, imported into separate contexts.
+ 4) Encrypts the supplied plaintext and decrypts the resulting ciphertext,
+    applying and removing caller-side padding when required.
+ 5) Compares the decrypted plaintext with the original plaintext.
+ 6) Destroys the contexts.
 
 When --aad is supplied, the same Additional Authenticated Data is passed to
 encryption and decryption.
+
+KEM path:
+
+ 1) Creates a key-pair context (ctx_keypair).
+ 2) Calls reset() and rotate() to generate a key pair.
+ 3) Serializes the shareable and private material.
+ 4) Creates ctx_pub and imports the shareable material.
+ 5) Creates ctx_priv and imports the private material.
+ 6) Compares the original and imported material.
+ 7) Calls encapsulate() using ctx_pub to obtain a KEM ciphertext and
+    a shared secret.
+ 8) Calls decapsulate() using ctx_priv and the KEM ciphertext to obtain
+    the corresponding shared secret.
+ 9) Reports the sizes of the serialized material, ciphertext and
+    shared secrets, and verifies shared-secret equality.
+10) Destroys the contexts.
+
+Using an independent ctx_priv also verifies private-state restoration.
+
+The tool uses the two-call allocation pattern for serialization and
+cryptographic operation outputs.
+
+A successful test is not a cryptographic conformance certification.
 
 Command:
 ./test_cipher_provider \
@@ -37,23 +101,31 @@ Arguments:
   If omitted, an empty configuration is used.
 
 --plain "<text>"
-  Optional plaintext.
+  Optional plaintext (encryption/decryption only).
   Default: "hello dvco".
 
 --aad "<text>"
   Optional Additional Authenticated Data used for both encryption and
-  decryption.
+  decryption. Not used for KEM.
 
 --help
 -h
   Print usage information.
 
-Example:
+Examples:
 ../../build/debug/bin/test_cipher_provider \
   --lib ../../build/debug/lib/libchacha20_poly1305_provider.so \
   --confstring "" \
   --plain "hello dvco" \
   --aad "product-123"
+
+../../build/debug/bin/test_cipher_provider \
+  --lib ../../build/debug/lib/libmlkem_provider.so \
+  --confstring "level=768"
+
+To test all three ML-KEM parameter sets, run from c/src/scripts:
+
+./test_mlkem.sh
 
 Limitation:
 The current test utility does not support zero-length plaintext. Its decryption
@@ -66,6 +138,7 @@ containing only Additional Authenticated Data (AAD).
 A future update will support zero-length plaintext while ensuring that actual
 decryption and authentication are still performed.
 
+
 ====================================================
 bench_cipher_provider
 ====================================================
@@ -75,14 +148,14 @@ bench_cipher_provider measures cipher-provider performance through the
 crypto-agility framework ABI.
 
 Logic:
-The tool:
- 1) Parses the arguments and provider confstring.
- 2) Creates deterministic plaintext of the requested size.
- 3) Loads the provider and reads its metadata.
- 4) Prepares the category-specific encryption and decryption contexts.
- 5) Runs a correctness roundtrip.
- 6) Measures encryption throughput.
- 7) Measures decryption using one of these modes:
+
+Encryption/decryption path:
+
+ 1) Creates deterministic plaintext of the requested size.
+ 2) Prepares the category-specific encryption and decryption contexts.
+ 3) Runs a correctness roundtrip.
+ 4) Measures encryption throughput.
+ 5) Measures decryption using one of these modes:
 
     reuse
       Create and initialize one decrypt context, then decrypt N times.
@@ -90,11 +163,37 @@ The tool:
     cycle
       Create, initialize, decrypt, and destroy the context on every iteration.
 
- 8) Prints timings, operations per second, and MiB/s.
+ 6) Prints timings, operations per second, and MiB/s.
 
 When --aad is supplied, the same Additional Authenticated Data is used by the
 correctness check and by every timed encryption and decryption operation.
-MiB/s is calculated from payload bytes; AAD processing time is included.
+MiB/s is calculated from the bytes submitted to encryption, including padding
+when applied. AAD processing time is included but AAD bytes are not counted.
+
+KEM path:
+
+ 1) Creates and resets a key-pair context.
+ 2) Measures N calls to rotate() (key-pair generation).
+ 3) Serializes the shareable and private material of the last generated
+    key pair and imports them into independent contexts.
+ 4) Allocates output buffers using the two-call allocation pattern.
+ 5) Performs a KEM roundtrip and verifies shared-secret equality.
+ 6) Measures N encapsulate() calls using the same public context.
+ 7) Measures N decapsulate() calls using the same private context
+    and the ciphertext produced by the last timed encapsulation.
+ 8) Verifies shared-secret equality again.
+ 9) Prints the total time, operations per second, and average time
+    per operation for key generation, encapsulation, and decapsulation.
+    Also prints the shareable, private, ciphertext and shared-secret sizes.
+
+Each operation is timed separately using CLOCK_MONOTONIC.
+
+Context creation, reset, serialization, deserialization, caller-side buffer
+allocation, and shared-secret comparison are outside the timed loops.
+Any overhead inside the provider methods is included in the measurements.
+
+KEM timings do not use the decrypt-mode argument. MiB/s is not reported
+for KEM operations.
 
 Command:
 ./bench_cipher_provider \
@@ -118,24 +217,25 @@ Arguments:
 
 --aad "<text>"
   Optional Additional Authenticated Data used for encryption and decryption.
+  Not used for KEM.
 
 --size <bytes>
-  Plaintext size.
+  Plaintext size (encryption/decryption only).
   Default: 1024.
 
 --iters <n>
-  Number of iterations.
+  Number of iterations for each measured operation.
   Default: 100000.
 
 --decrypt-mode <reuse|cycle>
-  Decryption benchmark mode.
+  Decryption benchmark mode (encryption/decryption only).
   Default: reuse.
 
 --help
 -h
   Print usage information.
 
-Example:
+Examples:
 ../../build/release/bin/bench_cipher_provider \
   --cipher ../../build/release/lib/libchacha20_poly1305_provider.so \
   --confstring "" \
@@ -144,6 +244,15 @@ Example:
   --iters 100000 \
   --decrypt-mode cycle
 
+../../build/release/bin/bench_cipher_provider \
+  --cipher ../../build/release/lib/libmlkem_provider.so \
+  --confstring "level=768" \
+  --iters 100000
+
+To benchmark all three ML-KEM parameter sets, run from c/src/scripts:
+
+ITERS=100000 ./bench_mlkem.sh
+
 
 ====================================================
 probe_cipher_provider
@@ -151,29 +260,57 @@ probe_cipher_provider
 
 Purpose:
 probe_cipher_provider prints provider inputs, serialized material, ciphertext,
-decrypted output, and roundtrip evidence.
+operation outputs, and roundtrip evidence.
 
 Use it to inspect provider behavior, compare implementations, and validate
 Linux/MCU interoperability before involving the complete application stack.
 
+The probe reports provider metadata, supported operation pairs, and
+applicable padding and external integrity-check requirements.
+
 Logic:
-The tool:
- 1) Parses the arguments and provider confstring.
- 2) Loads the provider and reads its metadata.
- 3) Creates the encryption context.
- 4) Uses material supplied through the confstring, when present.
- 5) Calls rotate() when no usable material is supplied.
- 6) Applies caller-side padding when required by provider metadata.
- 7) Serializes and prints the shareable material.
- 8) Encrypts the plaintext.
- 9) Imports the shareable material into a second context.
-10) Decrypts and removes caller-side padding when required.
-11) Verifies the roundtrip.
-12) Prints text, hexadecimal, and Base64 evidence.
+
+Encryption/decryption path:
+
+ 1) Creates the encryption context using the supplied confstring.
+ 2) Uses material supplied through the confstring, when present.
+    Calls rotate() only when the parsed configuration is empty.
+ 3) Applies caller-side padding when required by provider metadata.
+ 4) Serializes and prints the shareable material.
+ 5) Encrypts the plaintext.
+ 6) Imports the shareable material into a second context.
+ 7) Decrypts and removes caller-side padding when required.
+ 8) Verifies the roundtrip.
+ 9) Prints text, hexadecimal, and Base64 evidence.
 
 When --aad is supplied, the same Additional Authenticated Data is passed to
 encryption and decryption. The AAD is also printed as text, hexadecimal,
 Base64, and summary.aad_hex.
+
+Limitation:
+The encryption/decryption probe restores only shareable material in the
+decryption context. It does not support asymmetric payload encryption
+providers that require private material for decryption.
+
+KEM path:
+
+ 1) Creates a key-pair context using the supplied confstring.
+ 2) Calls reset() and rotate() to generate a key pair, even when the
+    confstring is not empty.
+ 3) Serializes the shareable and private material.
+ 4) Creates independent public and private contexts and imports the
+    corresponding serialized material.
+ 5) Calls encapsulate() to obtain a KEM ciphertext and a shared secret.
+ 6) Calls decapsulate() to obtain the corresponding shared secret.
+ 7) Compares the two shared secrets.
+ 8) Reports the shareable, private, ciphertext and shared-secret sizes.
+    Prints the shareable material, KEM ciphertext and both shared secrets
+    in hexadecimal and Base64, together with the compact summary fields.
+    The serialized private blob is not printed.
+
+The probe prints diagnostic cryptographic material, including shared
+secrets and potentially symmetric keys. Use it only with test data,
+not production keys.
 
 Command:
 ./probe_cipher_provider \
@@ -188,24 +325,36 @@ Arguments:
 
 --confstring "<string>"
   Optional provider configuration.
-  When omitted or empty, the tool generates provider material through rotate().
+  For encryption/decryption, calls rotate() if the parsed configuration
+  is empty.
+  For KEM, always generates a key pair using rotate().
 
 --plain "<text>"
-  Optional plaintext.
+  Optional plaintext (encryption/decryption only).
   Default: "hello dvco".
 
 --aad "<text>"
   Optional Additional Authenticated Data used for encryption and decryption.
+  Not used for KEM.
 
 --help
 -h
   Print usage information.
 
-Example:
+Examples:
 ../../build/debug/bin/probe_cipher_provider \
   --lib ../../build/debug/lib/libchacha20_poly1305_provider.so \
   --plain "hello dvco running on psoc" \
   --aad "aadangraz"
+
+../../build/debug/bin/probe_cipher_provider \
+  --lib ../../build/debug/lib/libmlkem_provider.so \
+  --confstring "level=768"
+
+To probe all three ML-KEM parameter sets, run from c/src/scripts:
+
+./probe_mlkem.sh
+
 
 Relationship With Other Tools:
 test_cipher_provider verifies the provider contract.
