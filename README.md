@@ -4,12 +4,11 @@
 
 # CRAG — Crypto-Agility Framework
 
-A framework for runtime replacement, coexistence, rotation, installation, and
-long-term evolution of cryptographic providers.
+A framework for loading, using, replacing and rotating cryptographic providers at runtime.
 
 ## Contents
 
-**I. Architecture and Core Concepts**
+**I. Using CRAG**
 
 1. [Overview and scope](#1-overview-and-scope)
 2. [Using a provider](#2-using-a-provider)
@@ -20,27 +19,25 @@ long-term evolution of cryptographic providers.
 4. [ABI versioning and plugin loading](#4-abi-versioning-and-plugin-loading)
 5. [Common types, return codes, and
    utilities](#5-common-types-return-codes-and-utilities)
-6. [Provider metadata contract](#6-provider-metadata-contract)
-7. [Complete vtable and function
-   contracts](#7-complete-vtable-and-function-contracts)
-8. [Cross-cutting operational and security
-   contracts](#8-cross-cutting-operational-and-security-contracts)
+6. [Provider metadata](#6-provider-metadata)
+7. [Provider API](#7-provider-api)
+8. [Common API rules](#8-common-api-rules)
 
 **III. Provider Implementation Guide**
 
 9. [Implementation checklist](#9-implementation-checklist)
-10. [Provider classes and validation](#10-provider-classes-and-validation)
+10. [Provider types and testing](#10-provider-types-and-testing)
 
 ---
 
-# I. Architecture and Core Concepts
+# I. Using CRAG
 
 
 ## 1. Overview and scope
 
 CRAG allows applications to load and switch between different cryptographic providers at runtime through a common C vtable interface. Each provider manages its own cryptographic algorithms, keys, state, and binary formats, allowing applications to change providers without modifying the code that uses them.
 
-Once a provider is loaded, the host retrieves its vtable and fixed **CID** (`cid`), creates an instance, and uses the provider API for encryption, decryption, key encapsulation, key decapsulation, state management, serialization, comparison, and diagnostics.
+Once a provider is loaded, the application can use it through the common CRAG interface to perform supported operations, including encryption, decryption, key encapsulation, key decapsulation, state management, serialization, comparison, and diagnostics.
 
 The interface supports several provider classes:
 
@@ -51,19 +48,45 @@ The interface supports several provider classes:
 - Key Encapsulation Mechanism (KEM) providers, such as ML-KEM.
 
 
-**Scope and assurance.** CRAG is a cryptographic agility framework. Included cipher 
-implementations primarily demonstrate interoperability under a common ABI; their presence 
-does not guarantee security or production suitability. Users are responsible for evaluating 
-the selected providers and their suitability for the intended application.
+**Relationship with other cryptographic frameworks.** CRAG is
+complementary to cryptographic APIs such as PSA Crypto. While PSA Crypto
+provides a common interface to cryptographic operations and key
+management, CRAG focuses on the runtime loading, coexistence, replacement
+and rotation of independent cryptographic providers. A CRAG provider
+can itself use PSA Crypto.
+
+**Scope and assurance.** The objective of CRAG is not to implement
+cryptographic algorithms, but to provide a framework that allows
+applications to use different cryptographic implementations through
+a common interface.
+
+The project team does not claim to be a team of cryptographers.
+The providers included in CRAG demonstrate how existing cryptographic
+implementations can be integrated into the framework. Their inclusion
+does not guarantee security or production suitability.
+
+Users are responsible for evaluating the selected providers and
+underlying cryptographic implementations for their intended application.
+
 
 ## 2. Using a provider
 
 
-Each provider exposes a static vtable (`dvco_cipher_provider_api_t`). Its `get_info()` function reports the ABI version, provider identity, CID, category and capability flags, and padding requirements. These properties belong to the provider implementation and are shared by all its instances. Supported cryptographic operations are identified by the non-NULL function pointers in the vtable (see [§7](#7-complete-vtable-and-function-contracts)).
+Each provider exposes a static vtable (`dvco_cipher_provider_api_t`). The application can call `get_info()` to obtain the provider metadata (see [§6](#6-provider-metadata)). Supported cryptographic operations are identified by the non-NULL function pointers in the vtable (see [§7](#7-provider-api)).
 
 Each instance has its own context (`dvco_cipher_ctx_t *`), containing configuration, cryptographic state, temporary data, and error information. The context is opaque and is managed through the provider API.
 
-A typical lifecycle is:
+To load a provider on a POSIX system:
+
+1. Load the provider shared library with `dlopen()`.
+2. Resolve `DVCO_CIPHER_PROVIDER_GET_API_SYMBOL` with `dlsym()`.
+3. Call the exported function to obtain the vtable.
+4. Call `get_info()` to check the reported ABI version and obtain any other metadata the application needs.
+
+Only load trusted libraries built for the application's ABI version. See
+[§4](#4-abi-versioning-and-plugin-loading) for details.
+
+A typical sequence of calls after loading the provider is:
 
 1. `create()` establishes a context which may require key generation or installation before it can perform cryptographic operations.
 2. `rotate()` activates fresh state, or an applicable `deserialize_*()` method
@@ -71,9 +94,8 @@ A typical lifecycle is:
 3. Call the supported cryptographic operations (`encrypt()`/`decrypt()` or
    `encapsulate()`/`decapsulate()`) and serialization or comparison methods
    when their required state is present.
-4. `reset()` may clear or reinitialize provider-defined runtime state without
-   destroying the instance.
-5. `destroy()` releases resources and invalidates the handle.
+4. If needed, call `reset()` to reset the context as documented by the provider.
+5. Call `destroy()` to release the context. Before unloading the provider library, destroy all its contexts and stop using its vtable.
 
 
 ## 3. Shareable state, private state, and cryptographic outputs
@@ -112,14 +134,14 @@ The public header `c/include/ciphers/cipher_provider.h` currently defines:
 ```
 
 
-**ABI compatibility.** Providers and host applications **MUST** use compatible ABI versions. Different major versions cannot be mixed, while minor versions may introduce backward-compatible changes. ABI 3.0 adds `encapsulate()` and `decapsulate()` after `last_error()`. The original method signatures and order are unchanged. Providers compiled for ABI 2.0 must not be loaded as ABI 3.0 providers; rebuild them against the new header.
+**ABI compatibility.** Providers and applications **MUST** use compatible ABI versions. Different major versions cannot be mixed, while minor versions may introduce backward-compatible changes. ABI 3.0 adds `encapsulate()` and `decapsulate()` after `last_error()`. The original method signatures and order are unchanged. Providers compiled for ABI 2.0 must not be loaded as ABI 3.0 providers; rebuild them against the new header.
 
-**Known limitation.** The current plugin interface cannot check ABI compatibility before calling `get_info()`. An incompatible provider may therefore overwrite the caller's metadata buffer.
+**Known limitation.** The current plugin interface cannot check ABI compatibility before calling `get_info()`. An incompatible provider may therefore overwrite the application's metadata buffer.
 
 
 ### Plugin entry point
 
-Every plugin shared library must export the canonical function and symbol:
+Every provider shared library must export the following function:
 
 ```c
 int dvco_cipher_provider_get_api(
@@ -135,9 +157,7 @@ typedef int (*dvco_cipher_provider_get_api_fn)(
 
 The entry point must validate `out_api`, return `DVCO_CP_OK` on success or a
 non-OK status on failure, and supply a stable, static provider vtable through the
-output pointer. The loader resolves the **exact** exported symbol indicated by
-`DVCO_CIPHER_PROVIDER_GET_API_SYMBOL`. The version-negotiation limitation above
-applies even when this symbol is found successfully.
+output pointer. The application uses `DVCO_CIPHER_PROVIDER_GET_API_SYMBOL` to find the exported function. Finding the symbol does not establish ABI compatibility.
 
 ## 5. Common types, return codes, and utilities
 
@@ -161,9 +181,9 @@ typedef struct dvco_buf_s {
 } dvco_buf_t;
 ```
 
-`dvco_selector_t` is a 16-bit unsigned integer used for provider CID. 
-`dvco_kv_t` carries a caller-owned provider-specific configuration key/value pair. 
-`create()` accepts an optional array of configuration parameters. 
+`dvco_selector_t` is a 16-bit unsigned integer used for provider CID.
+`dvco_kv_t` carries an application-owned provider-specific configuration key/value pair.
+`create()` accepts an optional array of configuration parameters.
 Each provider implementation defines which parameters are supported and how unknown parameters are handled.
 
 
@@ -171,10 +191,9 @@ Each provider implementation defines which parameters are supported and how unkn
 - `data`: pointer to the output buffer.
 - `cap`: total capacity of the buffer, in bytes.
 - `len`: number of bytes written, or the required buffer size when querying.
-For a single output buffer, the caller sets `data = NULL` to query the required size. For `encapsulate()`, both output data pointers must be NULL to query both sizes. The provider must never write beyond `cap`.
 
-For details on how providers report the required buffer size and write their output, see
-[§8](#8-cross-cutting-operational-and-security-contracts).
+
+See [§8.1](#81-output-buffers) for how applications use output buffers, and [§7.15](#715-encapsulate--generate-a-shared-secret) for the two outputs of `encapsulate()`.
 
 ### Return codes
 
@@ -208,7 +227,6 @@ typedef enum dvco_cp_rc_e {
 | `CRYPTO` | Cryptographic operation, randomness generation, padding verification, or authenticated decryption failed. |
 
 
-
 ### Framework keyfield utilities (not vtable methods)
 
 ```c
@@ -233,17 +251,17 @@ These utilities build and parse a binary field containing a provider CID followe
 
 `[CID:2][opaque:N]`
 
-The CID occupies 2 bytes in big-endian order. The remaining bytes contain data whose format is defined by the provider. No IID is included.
+The CID occupies 2 bytes in big-endian order. The remaining bytes contain data whose format is defined by the provider.
 
-- **`dvco_cp_build_keyfield_payload()`:** Combines the CID and opaque data into an output buffer. The required size is `2 + opaque_len`. Supports the standard two-call buffer sizing convention. Returns `DVCO_CP_ERR_INVALID_ARG` for invalid arguments or length overflow, and `DVCO_CP_ERR_BUFFER_TOO_SMALL` if the output buffer is insufficient. `opaque` may be `NULL` only when `opaque_len == 0`.
+- **`dvco_cp_build_keyfield_payload()`:** Combines the CID and opaque data into an output buffer. The required size is `2 + opaque_len`. Supports the output buffer size query described in [§8.1](#81-output-buffers). Returns `DVCO_CP_ERR_INVALID_ARG` for invalid arguments or length overflow, and `DVCO_CP_ERR_BUFFER_TOO_SMALL` if the output buffer is insufficient. `opaque` may be `NULL` only when `opaque_len == 0`.
 
 - **`dvco_cp_parse_keyfield_payload()`:** Extracts the CID and returns a pointer to the opaque data. The input must contain at least 2 bytes. Returns `DVCO_CP_ERR_PARSE` if it is too short, or `DVCO_CP_ERR_INVALID_ARG` for invalid pointers. No memory is allocated or copied: the returned pointer refers directly to the original input buffer.
 
 
-## 6. Provider metadata contract
+## 6. Provider metadata
 
 
-`get_info()` fills the caller-provided `dvco_cipher_provider_info_t` structure with the following metadata:
+`get_info()` fills the application-provided `dvco_cipher_provider_info_t` structure with the following metadata:
 
 ```c
 typedef struct dvco_cipher_provider_info_s {
@@ -260,13 +278,13 @@ typedef struct dvco_cipher_provider_info_s {
 } dvco_cipher_provider_info_t;
 ```
 
-On success, all fields must be initialized. The three string fields belong to the provider and must remain valid for its lifetime. The caller must not modify or free them.
+On success, all fields must be initialized. The three string fields belong to the provider and must remain valid for its lifetime. The application must not modify or free them.
 
-The `cid` must be unique within the interoperability domain. CRAG does not assign CIDs automatically.
+The `cid` must uniquely identify the provider among providers used by applications that exchange cryptographic data. CRAG does not assign CIDs automatically.
 
 ### Category flags
 
-`category_flags` is a `uint16_t` bitmask telling the caller how to handle
+`category_flags` is a `uint16_t` bitmask telling the application how to handle
 shareable and private state. It does not identify supported cryptographic operations:
 
 ```c
@@ -289,7 +307,7 @@ ML-KEM is an asymmetric provider.
 ### Capability flags and integrity guarantee
 
 `capability_flags` is a **64-bit provider-level bitmask** describing
-characteristics and obligations; it is not a per-message authentication result.
+provider capabilities. These flags do not report the result of an individual decryption.
 ABI 3.0 defines:
 
 ```c
@@ -297,30 +315,29 @@ ABI 3.0 defines:
 ```
 
 
-The `CRAG_CAP_EXTERNAL_INTEGRITY_CHECK` flag determines how the caller must handle decrypted plaintext:
+The `CRAG_CAP_EXTERNAL_INTEGRITY_CHECK` flag determines how the application must handle decrypted plaintext:
 
-- **Set:** the provider does not guarantee cryptographic integrity verification. The caller **MUST** perform an external integrity check before accepting or processing the plaintext and reject it if the check fails.
+- **Set:** the provider does not guarantee cryptographic integrity verification. The application **MUST** perform an external integrity check before accepting or processing the plaintext and reject it if the check fails.
 - **Clear:** successful `decrypt()` guarantees that the provider has cryptographically verified plaintext integrity. Authentication failures **MUST** cause decryption to fail without exposing unauthenticated plaintext.
 
 Every provider **MUST explicitly initialize `capability_flags`**, even when its value is zero. This flag applies only to payload decryption. KEM-only providers set it to zero; this says nothing about the validity of a KEM ciphertext or confirmation of a shared secret. For providers supporting payload decryption, the flag must reflect actual decryption behavior, not assumptions based on the algorithm or category.
 
-The caller **MUST** interpret these flags only when using compatible, trusted ABI metadata. Unknown capability bits provide no additional security guarantees. Any `decrypt()` failure requires plaintext rejection.
+The application **MUST** interpret these flags only when using compatible, trusted ABI metadata. Unknown capability bits provide no additional security guarantees. Any `decrypt()` failure requires plaintext rejection.
 
 **Important:** CRCs and checksums detect accidental corruption but do not provide cryptographic authentication. They cannot replace authentication or override a cryptographic verification failure.
 
 
-
 ### Padding metadata
 
-`pad_apply` and `pad_block_size` tell the host application whether it must handle plaintext padding:
+`pad_apply` and `pad_block_size` tell the application whether it must handle plaintext padding:
 
-- **`pad_apply == true`:** the host must apply PKCS#7 padding before `encrypt()` and remove it after `decrypt()`, using the block size specified by `pad_block_size`.
-- **`pad_apply == false`:** the host must not apply external padding. The provider handles input according to its implementation, which may include internal padding.
+- **`pad_apply == true`:** the application must apply PKCS#7 padding before `encrypt()` and remove it after `decrypt()`, using the block size specified by `pad_block_size`.
+- **`pad_apply == false`:** the application must not apply external padding. The provider handles input according to its implementation, which may include internal padding.
 
 These fields must reflect actual payload padding behavior. KEM-only providers
 set `pad_apply = false`; `pad_block_size` is not used.
 
-## 7. Complete vtable and function contracts
+## 7. Provider API
 
 The full `dvco_cipher_provider_api_t` interface in `cipher_provider.h` consists of
 **16 methods**. All providers use the same vtable layout. The declarations below
@@ -399,33 +416,29 @@ Check the vtable function pointers before calling cryptographic operations.
 
 Do not use `category_flags` or `capability_flags` to determine operation support.
 
-Method-specific responsibilities follow. The [cross-cutting
-contracts](#8-cross-cutting-operational-and-security-contracts) for buffers,
-framing, reusable state, AAD, padding, integrity, and error classification apply
-to these methods without being repeated at every entry.
+The following sections describe each method. The [common API rules](#8-common-api-rules) also apply.
 
 
 ### 7.1 `get_info()` — provider metadata
 
-- Fills the caller-provided `dvco_cipher_provider_info_t` structure with provider metadata. It can be called without creating a provider instance.
+- Fills the application-provided `dvco_cipher_provider_info_t` structure with provider metadata. It can be called without creating a provider instance.
 - On success, returns `DVCO_CP_OK` and initializes all metadata fields, including explicitly setting `capability_flags`. Returns `DVCO_CP_ERR_INVALID_ARG` if `out_info == NULL`.
 
-For metadata fields and their interpretation, see [§6](#6-provider-metadata-contract).
+For metadata fields and their interpretation, see [§6](#6-provider-metadata).
 
 ### 7.2 `create()` — context creation
 
-- **Inputs:** optional caller-owned `cfg` array of `dvco_kv_t`, `cfg_count`, and
+- **Inputs:** optional application-owned `cfg` array of `dvco_kv_t`, `cfg_count`, and
   `out_ctx` receiving the opaque context. `cfg == NULL` is valid for zero entries.
-- **Configuration:** the host passes key/value settings without interpreting them.
+- **Configuration:** the application passes key/value settings without interpreting them.
   Each provider documents recognized keys, invalid values, and whether unknown
   keys are ignored or rejected.
 - **On success:** return `DVCO_CP_OK` and assign a valid, initialized context to
   `*out_ctx`. It may remain inactive pending `rotate()` or appropriate
   deserialization.
 - **On failure:** return a non-OK code, leave `*out_ctx == NULL`, and release any
-  partial allocation. A partially constructed context must not escape.
-- **Ownership:** the caller holds an opaque provider-owned instance handle and
-  must eventually invoke `destroy()`.
+  partial allocation.
+- **Ownership:** the application holds a pointer to a context managed by the provider. It must call `destroy()` to release it.
 - **Typical errors:** `INVALID_ARG`, `ALLOC`, `CONFIG`.
 
 ### 7.3 `destroy()` — cleanup
@@ -440,13 +453,11 @@ For metadata fields and their interpretation, see [§6](#6-provider-metadata-con
 - Resets provider-defined runtime state without destroying the context. A provider
   may clear errors or transient state, reset safely managed counters, or
   transition to a documented inactive/clean state while retaining configuration.
-- The **exact post-reset state must be documented**. Reset should be conservative;
-  it should not silently generate fresh cryptographic state, which belongs to
-  `rotate()`.
+- Document the state of the context after reset. `reset()` should not generate new cryptographic state; use `rotate()` for that.
 - Typical errors: `INVALID_ARG` for `ctx == NULL`; `BAD_STATE` when the reset is
   not valid in the current state.
 
-### 7.5 `rotate()` — fresh activation
+### 7.5 `rotate()` — generate new state
 
 - Accepts **only `ctx`**: all rotation configuration is resolved by `create()`.
   There are no rotation-time key/value arguments.
@@ -466,8 +477,7 @@ For metadata fields and their interpretation, see [§6](#6-provider-metadata-con
 - Produces the provider-defined opaque shareable blob for the **state currently
   installed**. The blob may be confidential even though its name is “shareable.”
 - Requires serializable shareable state; without it, should return `BAD_STATE`.
-- Must implement the standard `dvco_buf_t` two-call sizing pattern described in
-  [§8](#8-cross-cutting-operational-and-security-contracts).
+- Must handle output buffers as described in [§8.1](#81-output-buffers).
 - Typical errors: `INVALID_ARG`, `BAD_STATE`, `BUFFER_TOO_SMALL`.
 
 
@@ -484,9 +494,7 @@ For metadata fields and their interpretation, see [§6](#6-provider-metadata-con
 
 ### 7.8 `compare_shareable()` — compare installed state
 
-- Parses and validates a candidate `blob[0..blob_len)` and compares it
-  **semantically** with the installed shareable state; this can support
-  validation, duplicate detection, and consistency checking.
+- Validates the supplied blob and checks whether it represents the same shareable state as the installed state.
 - Returns `DVCO_CP_OK` on a match and a non-OK code for malformed or nonmatching
   content. Use `PARSE` for malformed/structurally inconsistent blobs. A
   well-formed mismatch should use a documented, consistent non-OK result; if this
@@ -497,9 +505,7 @@ For metadata fields and their interpretation, see [§6](#6-provider-metadata-con
 
 - Serializes provider-defined private state for persistence or recovery; the
   representation may coincide with or differ entirely from shareable state.
-- Its *functionality* is optional: returning `DVCO_CP_ERR_NOT_SUPPORTED` is valid.
-  When implemented, it must follow the standard `dvco_buf_t` two-call sizing
-  contract. An unsupported operation has no size-query obligation.
+- If private export is not supported, return `DVCO_CP_ERR_NOT_SUPPORTED`. Otherwise, handle output buffers as described in [§8.1](#81-output-buffers).
 - Private data may contain secret keys or other local-only material and must be
   handled accordingly.
 
@@ -507,7 +513,7 @@ For metadata fields and their interpretation, see [§6](#6-provider-metadata-con
 
 - Validates and installs private state from the supplied blob, yielding the
   provider-defined usable state on success.
-- Its functionality is optional and may return `DVCO_CP_ERR_NOT_SUPPORTED`.
+- If private import is not supported, return `DVCO_CP_ERR_NOT_SUPPORTED`.
 - For asymmetric providers, this installs private state needed for decryption
   or decapsulation. It is not equivalent to installing a public shareable blob.
   The provider documents any required context configuration and whether the
@@ -516,15 +522,13 @@ For metadata fields and their interpretation, see [§6](#6-provider-metadata-con
 
 ### 7.11 `compare_private()` — optional private comparison
 
-- Checks semantic equivalence of a supplied private blob to the installed private
-  state, analogous to `compare_shareable()` but according to the private
-  serialization format.
+- Checks whether the supplied blob represents the same private state as the installed state.
 - An unimplemented feature may return
   `DVCO_CP_ERR_NOT_SUPPORTED`.
 - Invalid or malformed blobs and missing comparison state should be handled
   consistently with the provider's documented comparison/error policy.
 
-### 7.12 `encrypt()` — provider-owned ciphertext
+### 7.12 `encrypt()` — payload encryption
 
 - Available only when the encryption/decryption pair is supported. This method encrypts payload bytes; it is not a KEM operation.
 - `ctx` must have encryption-capable state: a symmetric key, an asymmetric public
@@ -533,43 +537,36 @@ For metadata fields and their interpretation, see [§6](#6-provider-metadata-con
   data; `out` describes opaque ciphertext output. If `in_len > 0`, `in_data`
   cannot be `NULL`.
 - The provider chooses the complete ciphertext representation, including any IV,
-  nonce, tag, tweak, mode header, or length encoding. The host must not rewrite
+  nonce, tag, tweak, mode header, or length encoding. The application must not rewrite
   this format.
-- Must implement the common two-call output-sizing pattern and keep installed
-  state reusable after each call.
+- Must handle output buffers as described in [§8.1](#81-output-buffers) and keep the installed state reusable.
 - AAD handling must follow the provider's documented policy (supported, ignored by
   design, or rejected with `NOT_SUPPORTED`); see
-  [§8](#8-cross-cutting-operational-and-security-contracts).
+  [§8](#8-common-api-rules).
 - Typical errors: `INVALID_ARG`, `BAD_STATE`, `NOT_SUPPORTED`, `BUFFER_TOO_SMALL`,
   `ALLOC`, `CRYPTO`.
 
-### 7.13 `decrypt()` — plaintext and verification
+### 7.13 `decrypt()` — payload decryption
 
 - Available only when the encryption/decryption pair is supported.
 - Requires decrypt-capable context state, such as a symmetric key or the
   corresponding asymmetric private key. Input is the opaque ciphertext produced by
   the same provider's `encrypt()`; `aad` is optional according to provider policy.
 - **Must accept exactly the provider-defined ciphertext format emitted by the
-  corresponding `encrypt()`**, without outer-layer reinterpretation or
-  normalization.
-- Must support the two-call `dvco_buf_t` sizing pattern. Sizing may conservatively
-  report an upper bound when validation, framing, or padding prevents knowing
-  final plaintext length in advance; a size query does **not** mean authentication
-  or decryption has succeeded.
-- Before accepting decrypted plaintext, the caller **MUST** follow the `CRAG_CAP_EXTERNAL_INTEGRITY_CHECK` requirements defined in [§6](#6-provider-metadata-contract).
+  corresponding `encrypt()`**, without requiring the application to change the ciphertext.
+- Must handle output buffers as described in [§8.1](#81-output-buffers). The reported capacity may exceed the actual plaintext length. A size query does not establish that decryption or authentication will succeed.
+- Before accepting decrypted plaintext, the application **MUST** follow the `CRAG_CAP_EXTERNAL_INTEGRITY_CHECK` requirements defined in [§6](#6-provider-metadata).
 - For AEAD providers, `decrypt()` **MUST** return `DVCO_CP_ERR_CRYPTO` if authentication fails, including verification of supported AAD, and **MUST NOT** expose unauthenticated plaintext.
 
 ### 7.14 `last_error()` — diagnostics
 
 - Returns the most recent context-specific, provider-owned **read-only**
-  diagnostic string, or `NULL` if none is available. The caller must not free or
+  diagnostic string, or `NULL` if none is available. The application must not free or
   modify it.
 - The string can be overwritten by later provider operations; providers should
-  update it on meaningful non-OK results whenever a context exists. Exact
-  thread-safety is provider-defined.
+  update it on meaningful non-OK results whenever a context exists. The provider defines whether concurrent calls are safe.
 - It cannot report a `create()` failure that happened before any context was
-  produced unless a provider separately implements an out-of-band diagnostic
-  mechanism.
+  produced unless the provider supplies another way to report that error.
 
 ### 7.15 `encapsulate()` — generate a shared secret
 
@@ -586,7 +583,7 @@ Available only when the KEM operation pair is supported.
 - If either output buffer is missing or too small, return
   `DVCO_CP_ERR_BUFFER_TOO_SMALL`, report both required lengths, and write neither
   output. Do not perform encapsulation or consume randomness.
-- On success, both `len` fields contain the actual output sizes. The caller
+- On success, both `len` fields contain the actual output sizes. The application
   owns both buffers.
 - Typical errors: `INVALID_ARG`, `BAD_STATE`, `BUFFER_TOO_SMALL`, `ALLOC`, `CRYPTO`.
 
@@ -599,10 +596,10 @@ Available only when the KEM operation pair is supported.
 - `private_ctx` must contain the matching private key.
 - `kem_ciphertext` and `kem_ciphertext_len` specify the ciphertext received
   from the encapsulating party.
-- `out_shared_secret` follows the standard two-call sizing convention.
+- Handle `out_shared_secret` as described in [§8.1](#81-output-buffers).
   A size query does not perform decapsulation.
 - Use separate, non-overlapping input and output buffers.
-- On success, the caller receives the shared secret. On failure, do not use the
+- On success, the application receives the shared secret. On failure, do not use the
   output. The provider rejects invalid ciphertext lengths with `DVCO_CP_ERR_PARSE`.
 - Typical errors: `INVALID_ARG`, `BAD_STATE`, `PARSE`, `BUFFER_TOO_SMALL`,
   `ALLOC`, `CRYPTO`.
@@ -613,75 +610,109 @@ Successful decapsulation does not confirm that both parties have the same
 secret.
 
 Key derivation, key confirmation, peer authentication and secure-session
-establishment are the responsibility of the calling application or protocol,
+establishment are the responsibility of the application or protocol,
 not the KEM provider.
 
-## 8. Cross-cutting operational and security contracts
+## 8. Common API rules
 
-### 8.1 Buffer ownership and two-call sizing
+### 8.1 Output buffers
 
-The following single-output methods must support the standard sizing pattern
-when implemented: `serialize_shareable()`, `encrypt()`, `decrypt()`,
-`serialize_private()`, and `decapsulate()`. Private serialization may return
-`NOT_SUPPORTED`; an unsupported method has no sizing obligation.
-For the two-output `encapsulate()` method, see [§7.15](#715-encapsulate--generate-a-shared-secret).
+The application using a CRAG provider is responsible for allocating and releasing the output buffers.
 
-1. Initialize `dvco_buf_t out = {0}` and call the method with `out.data == NULL`.
-2. The method returns `DVCO_CP_OK` and sets `out.len` to the required size (for
-   `decrypt()`, potentially a safe upper bound).
-3. Allocate at least that many bytes, set `out.data` and `out.cap`, and call the
-   method again.
-4. On success, the method sets `out.len` to the actual bytes written.
+Providers use `dvco_buf_t` to receive the buffer address and capacity and report the number of bytes written.
 
-If `out.data != NULL` and `out.cap` is insufficient, the method must set `out.len`
-to the required capacity and return `DVCO_CP_ERR_BUFFER_TOO_SMALL`. It must never
-write beyond `out.cap`. The buffer belongs to the caller; the provider fills it
-but does not transfer ownership of the caller's allocation. Querying capacity is
-not proof of cryptographic success, valid framing, or successful authentication.
-Decrypt output and failure handling remain subject to
-[§7.13](#713-decrypt--plaintext-and-verification). KEM ciphertext and shared
-secret output must not be confused; keep shared secrets confidential and wipe
-them when no longer needed.
+The following methods allow the application to query the required buffer size, when supported by the provider:
 
-### 8.2 Activation, reusable context, and serialization
+- `serialize_shareable()`
+- `serialize_private()`
+- `encrypt()`
+- `decrypt()`
+- `encapsulate()`
+- `decapsulate()`
 
-Operations must reject missing, inactive, or inappropriate state rather than
-accidentally using unrelated previously configured values. `rotate()` establishes
-fresh state for supported cryptographic operations; a deserializer installs
-the state needed for the operations defined by the provider's blob format.
-Public asymmetric state alone cannot enable decryption or decapsulation.
-Supported serialization must accurately reflect the installed state.
+If the required buffer size is unknown:
 
-Supported cryptographic operations (`encrypt()`, `decrypt()`, `encapsulate()`,
-and `decapsulate()`) **must not consume or invalidate the installed
-cryptographic material**. Once a context has been made usable through `create()`,
-`rotate()`, `deserialize_shareable()`, or `deserialize_private()`, it must remain
-valid and reusable across subsequent operations without requiring the caller to
-reinstall keys or provider state after every message. The provider must
-encapsulate and safely manage any per-message counter, IV, nonce, tweak, temporary
-state, padding, or authentication work; before returning it must restore
-externally visible state or leave the instance in a valid reusable state.
+1. Initialize `dvco_buf_t out = {0}` and call the provider method.
+2. On success, `out.len` contains the required capacity.
+3. Allocate the buffer, set `out.data` and `out.cap`, and call the method again.
+4. On success, `out.len` contains the actual number of bytes written.
 
-`serialize_shareable()` and `deserialize_shareable()` must agree on the
-provider-defined blob format and any required context configuration, including
-its length encoding (if present) and effective cryptographic parameters. The
-same applies to the optional private-state pair.
-`compare_shareable()` and `compare_private()` should compare semantic equality,
-not merely assume raw blob byte identity when the format permits multiple
-representations of equivalent state. Providers must validate blob structure and
-lengths before installation or comparison.
+If the required capacity is already known, the application can provide a preallocated buffer and execute the operation directly.
 
+If the buffer is too small, the provider returns `DVCO_CP_ERR_BUFFER_TOO_SMALL` and sets `out.len` to the required capacity. The provider must never write beyond `out.cap`.
+
+Querying the required capacity does not guarantee that the subsequent cryptographic operation will succeed. For `decrypt()`, the reported capacity may be greater than the actual plaintext length.
+
+`encapsulate()` is the only method that uses two output buffers. See [§7.15](#715-encapsulate--generate-a-shared-secret) for details.
+
+CRAG uses this approach to give applications full control over memory allocation. Applications can allocate buffers dynamically, use statically allocated memory, or reuse existing buffers. This is particularly useful in resource-constrained environments where dynamic memory allocation may be undesirable or unavailable. When the required capacity is known, the size-query call can be omitted.
+
+#### Example: exporting shareable state
+
+Assume `api` points to the provider vtable and `ctx` is a context containing shareable state.
+
+```c
+dvco_buf_t out = {0};
+int rc;
+
+// Query the required buffer size
+rc = api->serialize_shareable(ctx, &out);
+if (rc != DVCO_CP_OK)
+    return rc;
+
+// Allocate the output buffer
+out.cap = out.len;
+out.data = malloc(out.cap);
+if (out.data == NULL)
+    return DVCO_CP_ERR_ALLOC;
+
+// Export the shareable state
+rc = api->serialize_shareable(ctx, &out);
+if (rc == DVCO_CP_OK) {
+    // Use out.data, containing out.len bytes
+}
+
+// Release the output buffer
+free(out.data);
+
+return rc;
+```
+
+
+### 8.2 Context and state management
+
+A provider must reject operations if the context does not contain the required
+cryptographic state. `rotate()` generates new state. `deserialize_shareable()`
+and, when supported, `deserialize_private()` install previously exported state. An asymmetric
+public key alone does not enable decryption or decapsulation.
+
+Once a context is ready to use, the application must be able to call
+`encrypt()`, `decrypt()`, `encapsulate()` or `decapsulate()`, as supported,
+repeatedly without reinstalling the cryptographic material after each operation.
+These operations must not consume or invalidate the installed material.
+The provider is responsible for managing per-operation counters, IVs, nonces,
+tweaks, temporary data, padding and authentication. It must leave the context
+in a valid, reusable state.
+
+Serialization must export the currently installed state. Each provider must
+use compatible export and import formats for shareable state and, when
+supported, private state. Document the formats and any required configuration.
+
+`compare_shareable()` and `compare_private()` should compare the cryptographic
+state represented by the supplied data with the installed state. A byte-by-byte
+comparison is not sufficient if the provider accepts different representations
+of the same state. Validate the format and length before importing or comparing.
 
 ### 8.3 AAD handling
 
 AAD (Additional Authenticated Data) applies only to payload encryption and decryption and is optional. Each provider must document whether it supports AAD, ignores it, or rejects it with `DVCO_CP_ERR_NOT_SUPPORTED`. The same policy must apply to `encrypt()` and `decrypt()`.
 
-If `aad_len > 0`, the caller must provide a non-NULL `aad` pointer. Providers that authenticate AAD must reject decryption when the supplied AAD differs from the original. Providers that ignore AAD must not claim to authenticate it.
+If `aad_len > 0`, the application must provide a non-NULL `aad` pointer. Providers that authenticate AAD must reject decryption when the supplied AAD differs from the original. Providers that ignore AAD must not claim to authenticate it.
 
-### 8.4 Error-state and diagnostic policy
+### 8.4 Error handling
 
-On failure, providers must return an appropriate error code and must not report incomplete or 
-unauthenticated output as valid. Providers should clear sensitive data when appropriate and 
+On failure, providers must return an appropriate error code and must not report incomplete or
+unauthenticated output as valid. Providers should clear sensitive data when appropriate and
 provide useful diagnostics through `last_error()` when a context exists.
 
 ---
@@ -690,52 +721,27 @@ provide useful diagnostics through `last_error()` when a context exists.
 
 ## 9. Implementation checklist
 
+When implementing a provider:
 
-Use this checklist when implementing or reviewing a provider. The detailed contracts are documented in [Part II — Provider ABI Reference](#ii-provider-abi-reference).
+1. Set the ABI version, CID, provider information, category, capability flags
+   and padding fields as described in [§6](#6-provider-metadata).
+2. Initialize all 16 vtable members. Implement at least one complete
+   cryptographic operation pair and set unsupported pairs to NULL
+   (see [§7](#7-provider-api)).
+3. Define the opaque context, its configuration, key and state management,
+   and error handling. Document when it is ready to use.
+4. Document the supported operations, configuration, shareable and private
+   formats (if supported), ciphertext formats and sizes, and AAD and padding
+   behavior where applicable.
+5. Implement output buffer handling, state reuse, input validation and error
+   handling as described in [§7](#7-provider-api) and
+   [§8](#8-common-api-rules). Release resources and wipe sensitive data
+   where appropriate.
+6. Test the provider as described in [§10](#10-provider-types-and-testing).
 
-1. **Identity and metadata.** Choose a fixed, interoperably unique CID. Set
-   provider name/version/description and ABI 3.0. Initialize all metadata fields.
-   Set the category according to the shareable/private state. Set
-   `CRAG_CAP_EXTERNAL_INTEGRITY_CHECK` according to actual payload decryption
-   behavior; KEM-only providers set `capability_flags` to zero and disable padding.
-2. **Vtable.** Explicitly initialize all 16 members. Supply at least one
-   complete cryptographic operation pair. Set both members of an unsupported
-   pair to NULL; implement the remaining methods according to their contracts.
-3. **Opaque instance.** Define the context behind `dvco_cipher_ctx_t`, containing
-   runtime cryptographic state, configuration resolved at `create()`, and
-   contextual diagnostics. Preserve the required creation/failure ownership
-   contract.
-4. **Activation.** Document whether `create()` is immediately operational or needs
-   `rotate()`/deserialization, and consistently reject inactive operations with
-   `BAD_STATE`.
-5. **Shareable serialization.** Document fields, lengths, key/parameter
-   representation, required context configuration (if any), and which operations
-   the imported state enables.
-6. **Private serialization.** Specify whether it is supported and, if so, whether
-   its format is identical, related, or distinct from shareable material. Protect
-   private keys and other secrets and document persistence/recovery use.
-7. **Cryptographic operations.** Document payload ciphertext framing or KEM
-   ciphertext and shared-secret formats and sizes. Corresponding operations must
-   accept each other's ciphertext formats. Keep installed state reusable.
-8. **AAD and padding.** For payload encryption providers, document AAD support
-   and make padding metadata match actual behavior.
-9. **Output sizing.** Implement the `dvco_buf_t` two-call pattern and
-   `BUFFER_TOO_SMALL` for every supported output operation, including both
-   outputs of encapsulation; report actual lengths and never exceed capacity.
-10. **Input validation.** Check NULL pointers, length combinations, blob
-    structure, state prerequisites, and provider-specific algorithm constraints.
-    Distinguish invalid arguments, parsing, and cryptographic failures.
-11. **Sensitive-data cleanup.** Wipe secrets where appropriate; avoid leaks,
-    incomplete initialization, and publishing half-written state as success.
-12. **Diagnostics.** Maintain useful `last_error()` text on meaningful failures
-    when a context is available.
-13. **Interoperability and assurance.** Test supported operations, lifecycle,
-    metadata, serialization, comparison, sizing, invalid input and error
-    handling as described in [§10](#10-provider-classes-and-validation).
+## 10. Provider types and testing
 
-## 10. Provider classes and validation
-
-### Class-specific implementation considerations
+### Provider types
 
 | Provider class | Main choices and risks | Integrity capability requirement |
 |---|---|---|
@@ -769,12 +775,12 @@ To use the provider:
    the public key with `serialize_shareable()`.
 2. Sender: create a context with the same level, import the recipient's public
    key with `deserialize_shareable()`, then call `encapsulate()` using the
-   two-output sizing convention.
+   output buffer handling described in [§7.15](#715-encapsulate--generate-a-shared-secret).
 3. Recipient: call `decapsulate()` with the received KEM ciphertext and the
    private-key context.
 
 Both sides obtain the same shared secret when matching keys and unmodified
-ciphertext are used. Use the shared secret in the calling protocol; do
+ciphertext are used. Use the shared secret in the application protocol; do
 not treat the KEM operation as payload encryption or peer authentication.
 
 `serialize_shareable()` exports the raw FIPS 203 encapsulation key.
@@ -789,7 +795,7 @@ portable C implementation is compiled directly into the provider. OpenSSL
 `RAND_priv_bytes()` supplies secure randomness. See
 [`man.txt`](c/src/ciphers/mlkem/man.txt) for integration details.
 
-### Minimum validation matrix
+### Testing a provider
 
 A provider should be tested at least for:
 
@@ -807,21 +813,15 @@ A provider should be tested at least for:
   private state and compare the shared secrets.
 - Supported private serialization/deserialization and `compare_private()`;
   `NOT_SUPPORTED` behavior when functionality is intentionally absent.
-- Two-call output sizing, exact/upper-bound sizing as applicable, undersized
-  buffers, buffer ownership and no overrun; for encapsulation, verify both
-  queried lengths, missing/undersized output handling and no partial output.
+- Output buffer size queries, actual output lengths, undersized buffers, and no writes beyond capacity. For encapsulation, check both output sizes and verify that neither output is written if either buffer is missing or too small.
 - Inactive-state failures, malformed shareable/private blobs, invalid framing,
   invalid pointer/length pairs, and configuration rejection.
-- Interoperability between independently created contexts, and repeated
-  operations without forced key reinstallation.
-- **Encryption providers:** payload round-trips, supported AAD round-trips and
-  incorrect-AAD rejection; documented rejection or ignoring of AAD where applicable.
+- Operations between separately created contexts and repeated operations without reinstalling keys.
+- **Encryption providers:** encrypt and decrypt payloads, with AAD where supported. Check rejection of incorrect AAD, or the documented behavior for unsupported AAD.
 - For payload encryption providers **clearing** `CRAG_CAP_EXTERNAL_INTEGRITY_CHECK`:
   tampered ciphertext, invalid tags, and incorrect supported AAD must be rejected
   without exposing usable plaintext.
-- For payload encryption providers **setting** that flag: the consuming
-  upper-layer path must apply its external integrity check before accepting
-  plaintext, and must reject failure.
+- For payload encryption providers **setting** that flag: the application must perform its external integrity check before accepting plaintext and reject it if the check fails.
 - **KEM providers:** shared-secret equality for valid ciphertext; incorrect key or
   ciphertext lengths, missing required state, and invalid ciphertext behavior
   according to the algorithm. Do not expect ML-KEM to reject every modified
@@ -835,8 +835,5 @@ The `test_cipher_provider` utility selects the test path from the provider
 metadata and supported vtable operations. The script
 [`test_mlkem.sh`](c/src/scripts/test_mlkem.sh) exercises all three ML-KEM levels.
 
-Testing upper-layer enforcement requires access to the relevant consuming
-application; the provider library and test utilities alone cannot prove
-application acceptance policy. Tests of example cipher implementations also do not
-replace independent cryptographic review.
+Test application-level integrity checks in the application itself. Provider tests alone cannot establish that the application rejects invalid plaintext. These tests do not replace independent cryptographic review.
 
